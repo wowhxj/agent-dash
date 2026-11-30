@@ -371,7 +371,9 @@ visibility choices survive intermediate updates, but not the finish transition."
            (name (agent-dash--backend-name (agent-dash-session-backend s)))
            (status (cond ((eq state 'dead) "disconnected")
                          ((> requests 0) "waiting")
-                         (running "thinking") (t "idle"))))
+                         (running "thinking")
+                         ((agent-dash-data s :acp-turn-error) "interrupted")
+                         (t "idle"))))
       (propertize
        (string-replace
         "%" "%%"
@@ -388,6 +390,7 @@ visibility choices survive intermediate updates, but not the finish transition."
        (concat name ": " (symbol-name state)
                (when (and running phase) (concat " · " phase))
                (when (> requests 0) "\nC-c C-a: answer pending requests")
+               (when (equal status "interrupted") "\nC-c C-e: continue the interrupted turn")
                (when (> (+ steering follow-up) 0)
                  (concat "\nS: steering; F: follow-up (local pending + native reported)."
                          "\nC-c q: manage local queue.")))))))
@@ -548,6 +551,7 @@ Redisplay never issues requests.  Run state belongs only in the mode line."
     (define-key map (kbd "C-c C-b") #'agent-dash-switch-chat)
     (define-key map (kbd "C-c C-a") #'agent-dash-answer)
     (define-key map (kbd "C-c C-r") #'agent-dash-resume)
+    (define-key map (kbd "C-c C-e") #'agent-dash-continue-interrupted)
     (define-key map (kbd "C-c @") #'agent-dash-insert-reference)
     map)
   "Keymap for `agent-dash-mode'.")
@@ -797,6 +801,18 @@ Return the session."
   (if (derived-mode-p 'agent-dash-queue-edit-mode)
       (agent-dash-queue-edit-save)
     (agent-dash--submit nil)))
+
+(defun agent-dash-continue-interrupted ()
+  "Ask agy to continue an interrupted turn, preserving the composer and queue."
+  (interactive)
+  (let ((session agent-dash--session))
+    (unless (and session (eq (agent-dash-session-backend session) 'agy)
+                 (eq (agent-dash-session-state session) 'idle)
+                 (agent-dash-data session :acp-turn-error))
+      (user-error "No interrupted Antigravity turn to continue"))
+    (agent-dash-backend-send 'agy session "Please continue" nil 'prompt)
+    (agent-dash-set-data session :acp-turn-error nil)
+    (force-mode-line-update)))
 
 (defun agent-dash-steer ()
   "Steer the active DSH run, or stage the draft in `agent-dash-queue'."

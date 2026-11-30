@@ -135,8 +135,10 @@ A change of kind, or a tool call in between, starts a new item."
              (when-let* ((reason (agent-dash-jget result "stopReason")))
                (agent-dash-emit session
                                 (list :type 'run :state 'idle
-                                      :outcome (if (equal reason "cancelled")
-                                                   'cancelled 'ended)))
+                                      :outcome (cond
+                                                ((agent-dash-data session :acp-turn-error) 'error)
+                                                ((equal reason "cancelled") 'cancelled)
+                                                (t 'ended))))
                (unless (equal reason "end_turn")
                  (agent-dash-emit session
                                   (list :type 'notice :text (format "stopped: %s" reason)))))
@@ -212,6 +214,7 @@ Dispatch records to ON-RECORD when supplied."
        (lambda (result error)
          (agent-dash-delivery-result
           session queue-id (and (not error)
+                                (not (agent-dash-data session :acp-turn-error))
                                 (member (agent-dash-jget result "stopReason") '(nil "end_turn"))))
          (when (and error images (not queue-id))
            (agent-dash-image-send-failed session token error)))))))
@@ -253,19 +256,22 @@ Dispatch records to ON-RECORD when supplied."
           (setq cursor (agent-dash-jget result "nextCursor"))))
     (nreverse rows)))
 
+(defun agent-dash-acp-history-record (session record)
+  "Apply the conversation portion of ACP RECORD to a history SESSION."
+  (when (equal (agent-dash-jget record "method") "session/update")
+    (let ((update (agent-dash-jget record "params" "update")))
+      (pcase (agent-dash-jget update "sessionUpdate")
+        ((or "user_message_chunk" "agent_message_chunk")
+         (agent-dash-acp-update session update))
+        ((or "tool_call" "agent_thought_chunk")
+         (agent-dash-set-data session :kind nil))))))
+
 (defun agent-dash-acp-load-history (session command id cwd)
   "Populate SESSION from ACP COMMAND replay of ID in CWD."
   (agent-dash-holder-oneshot
    command `(("initialize" . ,agent-dash-acp-client)
              ("session/load" . (:sessionId ,id :cwd ,cwd :mcpServers [])))
-   (lambda (record)
-     (when (equal (agent-dash-jget record "method") "session/update")
-       (let ((update (agent-dash-jget record "params" "update")))
-         (pcase (agent-dash-jget update "sessionUpdate")
-           ((or "user_message_chunk" "agent_message_chunk")
-            (agent-dash-acp-update session update))
-           ((or "tool_call" "agent_thought_chunk")
-            (agent-dash-set-data session :kind nil))))))))
+   (lambda (record) (agent-dash-acp-history-record session record))))
 
 (defun agent-dash-acp-transcript (command id root &optional timeout)
   "Read session ID under ROOT through ACP COMMAND, with optional TIMEOUT."

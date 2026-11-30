@@ -7,6 +7,7 @@
 ;;; Code:
 
 (require 'agent-dash-acp)
+(require 'agent-dash-queue)
 (require 'url-util)
 
 (defgroup agent-dash-agy nil "Antigravity backend of `agent-dash'." :group 'agent-dash)
@@ -220,13 +221,30 @@ With ALLOW-PREFIX, the holder might still be replaying later prompts."
        users prompts))))
 
 (defun agent-dash-agy--record (session record)
-  "Apply ACP RECORD to SESSION and supplement the completed history replay."
+  "Apply ACP RECORD to SESSION, tracking executor interruptions and history."
+  (when (equal (agent-dash-jget record "type") "agent_dash_user")
+    (agent-dash-set-data session :acp-turn-error nil))
   (agent-dash-acp-record session record)
   (let* ((update (agent-dash-jget record "params" "update"))
          (result (agent-dash-jget record "result"))
          (options (or (agent-dash-jget result "configOptions")
                       (and (equal (agent-dash-jget update "sessionUpdate") "config_option_update")
                            (agent-dash-jget update "configOptions")))))
+    ;; agy streams executor failures as assistant text, then reports end_turn.
+    (when (and (equal (agent-dash-jget update "sessionUpdate") "agent_message_chunk")
+               (eq (agent-dash-session-state session) 'running)
+               (not (agent-dash-data session :acp-turn-error)))
+      (let* ((id (agent-dash-acp-segment session 'assistant))
+             (text (plist-get (agent-dash-item session id) :text)))
+        (when (and text (string-match-p "^[ \t]*⚠️? agent executor error:" text))
+          (agent-dash-set-data session :acp-turn-error t)
+          (when (and (not agent-dash-replaying) (agent-dash-queue-managed-p session))
+            (agent-dash-queue-pause session)))))
+    (when (and (agent-dash-jget result "stopReason")
+               (agent-dash-data session :acp-turn-error))
+      (agent-dash-emit session
+                       (list :type 'notice :level 'error
+                             :text "Antigravity execution interrupted. C-c C-e continues.")))
     (when-let* ((mode (seq-find (lambda (option) (equal (agent-dash-jget option "id") "mode"))
                                 options)))
       (agent-dash-set-data session :agy-mode mode)
@@ -285,14 +303,49 @@ With ALLOW-PREFIX, the holder might still be replaying later prompts."
        index)
       (nreverse result))))
 
+(defun agent-dash-agy--holder-history (session holder)
+  "Populate SESSION with conversation items from the live HOLDER log."
+  (let ((file (expand-file-name "out.jsonl" holder)))
+    (with-temp-buffer
+      (when (file-readable-p file)
+        (insert-file-contents file)
+        (let ((start (point)))
+          (while (search-forward "\n" nil t)
+            (let ((record (ignore-errors
+                            (agent-dash-json-read
+                             (buffer-substring-no-properties start (1- (point)))))))
+              (setq start (point))
+              (if (equal (agent-dash-jget record "type") "agent_dash_user")
+                  (agent-dash-acp-record session record)
+                (agent-dash-acp-history-record session record)))))))))
+
+(defun agent-dash-agy--history-root (row)
+  "Return a local working directory for the history of ROW."
+  (let ((root (plist-get row :root)))
+    (if (and root (not (file-remote-p root)) (file-directory-p root))
+        root temporary-file-directory)))
+
 (defun agent-dash-agy--transcript (command row &optional timeout)
-  "Replay Antigravity ROW via COMMAND, waiting at most TIMEOUT seconds."
-  (unless (plist-get row :empty)
-    (let ((root (plist-get row :root)))
-      (agent-dash-acp-transcript command (plist-get row :id)
-                                 (if (and root (not (file-remote-p root)) (file-directory-p root))
-                                     root temporary-file-directory)
-                                 timeout))))
+  "Read Antigravity ROW, waiting at most TIMEOUT seconds for ACP COMMAND."
+  (let* ((id (plist-get row :id))
+         (root (agent-dash-agy--history-root row))
+         (holder (agent-dash-holder-find 'agy id)))
+    (cond
+     (holder
+      (let ((session (agent-dash-session-create 'agy root))
+            (agent-dash-event-functions nil)
+            (agent-dash-update-functions nil)
+            turns)
+        (agent-dash-agy--holder-history session holder)
+        (dolist (item (agent-dash-session-items session))
+          (let ((role (plist-get item :type))
+                (text (plist-get item :text)))
+            (if (and (eq role 'assistant) (eq (caar turns) role))
+                (setcdr (car turns) (concat (cdar turns) text))
+              (push (cons role text) turns))))
+        (nreverse turns)))
+     ((not (plist-get row :empty))
+      (agent-dash-acp-transcript command id root timeout)))))
 
 (cl-defmethod agent-dash-backend-sessions ((_ (eql agy)) root)
   "List saved Antigravity sessions for ROOT with their first and last user prompts."
@@ -322,16 +375,18 @@ With ALLOW-PREFIX, the holder might still be replaying later prompts."
 
 (cl-defmethod agent-dash-backend-history-items ((_ (eql agy)) row)
   "Replay saved Antigravity history for ROW as a timeline."
-  (let* ((root (plist-get row :root))
-         (cwd (if (and root (not (file-remote-p root)) (file-directory-p root))
-                  root temporary-file-directory))
+  (let* ((cwd (agent-dash-agy--history-root row))
          (id (plist-get row :id))
          (session (agent-dash-session-create 'agy cwd))
+         (holder (agent-dash-holder-find 'agy id))
          (agent-dash-event-functions nil)
          (agent-dash-update-functions nil))
-    (unless (plist-get row :empty)
-      (agent-dash-acp-load-history session (agent-dash-agy--command) id cwd)
-      (agent-dash-agy--restore-images session id))
+    (cond
+     (holder (agent-dash-agy--holder-history session holder))
+     ((not (plist-get row :empty))
+      (agent-dash-acp-load-history session (agent-dash-agy--command) id cwd)))
+    (when (agent-dash-session-items session)
+      (agent-dash-agy--restore-images session id (and holder t)))
     session))
 
 (provide 'agent-dash-agy)
