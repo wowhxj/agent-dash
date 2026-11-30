@@ -141,8 +141,10 @@
     (dolist (backend '(codex pi dsh hermes agy))
       (puthash backend (list :rows (list (list :backend backend :id "same" :running t)))
                agent-dash-hub--sources))
-    (should (equal (agent-dash-hub--backup-active-ids)
-                   '("agy:same" "codex:same" "dsh:same" "hermes:same" "pi:same")))))
+    (cl-letf (((symbol-function 'agent-dash-holder-find)
+               (lambda (backend id) (and (eq backend 'agy) (equal id "same")))))
+      (should (equal (agent-dash-hub--backup-active-ids)
+                     '("agy:same" "codex:same" "dsh:same" "hermes:same" "pi:same"))))))
 
 (ert-deftest agent-dash-backup-failed-cli-reports-stderr ()
   (let (done failure (deadline (+ (float-time) 10)))

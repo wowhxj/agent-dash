@@ -8,6 +8,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'ert-x)
 (require 'agent-dash)
 (require 'agent-dash-fake)
 
@@ -213,6 +214,40 @@
                                 (agent-dash-hub--all))))
              (should-not (agent-dash-hub-live-p row))))
        (kill-buffer buffer)))))
+
+(ert-deftest agent-dash-hub-test-agy-live-status-does-not-wait-for-history ()
+  (agent-dash-hub-test-with-hub
+   (ert-with-temp-directory agent-dash-directory
+     (let* ((agent-dash-backends '(agy))
+            (agent-dash--sessions nil)
+            (agent-dash-history--jobs (make-hash-table :test #'equal))
+            (session (agent-dash-session-create 'agy temporary-file-directory))
+            (holder (agent-dash-holder-dir 'agy "holder-uuid"))
+            (pid-file (expand-file-name "pid" holder))
+            (row (agent-dash-hub--row 'agy '(:id "native-id" :running t))))
+       (make-directory holder t)
+       (with-temp-file (expand-file-name "sid" holder) (insert "native-id"))
+       (with-temp-file pid-file (insert (number-to-string (emacs-pid))))
+       (puthash 'agy (list :status 'loading :rows (list row)) agent-dash-hub--sources)
+       (puthash '(agy sessions nil) 'slow-history-worker agent-dash-history--jobs)
+       (setq agent-dash-hub--live-only t)
+       (agent-dash-hub--render)
+       (should (equal (agent-dash-hub-test-ids) '("native-id")))
+       (with-temp-file pid-file (insert "0"))
+       (agent-dash-emit session '(:type run :state dead))
+       (should-not (agent-dash-hub-test-ids))
+       ;; A worker can still publish the snapshot it took before the exit.
+       (agent-dash-hub--history-updated 'agy '(:ok t :value ((:id "native-id" :running t))))
+       (should-not (agent-dash-hub-test-ids))
+       (with-temp-file pid-file (insert (number-to-string (emacs-pid))))
+       (agent-dash-hub--render)
+       (should (equal (agent-dash-hub-test-ids) '("native-id")))
+       (with-temp-file pid-file (insert "0"))
+       (cl-letf (((symbol-function 'agent-dash-history-request) (lambda (&rest _) nil)))
+         (call-interactively (lookup-key agent-dash-hub-mode-map (kbd "g"))))
+       (should (plist-get (car (plist-get (gethash 'agy agent-dash-hub--sources) :rows))
+                          :running))
+       (should-not (agent-dash-hub-test-ids))))))
 
 (ert-deftest agent-dash-hub-test-detach-refreshes-without-marking-process-dead ()
   (agent-dash-hub-test-with-hub

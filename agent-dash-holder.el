@@ -180,16 +180,34 @@ so a later attach replays them in order."
                 nil 'silent)
   (run-hook-with-args 'agent-dash-session-change-functions session))
 
+(defun agent-dash-holder--directories (backend)
+  "Return the instance directories of BACKEND."
+  (mapcar #'file-name-as-directory
+          (file-expand-wildcards
+           (expand-file-name (format "instances/%s-*" backend) agent-dash-directory))))
+
+(defun agent-dash-holder--sid (dir)
+  "Read the native session ID recorded in holder DIR."
+  (let ((file (agent-dash-holder--file dir "sid")))
+    (when (file-readable-p file)
+      (with-temp-buffer (insert-file-contents file) (buffer-string)))))
+
 (defun agent-dash-holder-find (backend sid)
   "Return the directory of the live holder of BACKEND session SID, or nil."
-  (seq-find (lambda (dir)
-              (let ((file (agent-dash-holder--file dir "sid")))
-                (and (file-readable-p file)
-                     (equal sid (with-temp-buffer (insert-file-contents file) (buffer-string)))
-                     (agent-dash-holder-alive-p dir))))
-            (mapcar #'file-name-as-directory
-                    (file-expand-wildcards
-                     (expand-file-name (format "instances/%s-*" backend) agent-dash-directory)))))
+  (when sid
+    (seq-find (lambda (dir)
+                (and (equal sid (agent-dash-holder--sid dir))
+                     (agent-dash-holder-alive-p dir)))
+              (agent-dash-holder--directories backend))))
+
+(defun agent-dash-holder-live-sids (backend)
+  "Return a set of native session IDs with live BACKEND holders."
+  (let ((ids (make-hash-table :test #'equal)))
+    (dolist (dir (agent-dash-holder--directories backend))
+      (when-let* (((agent-dash-holder-alive-p dir))
+                  (sid (agent-dash-holder--sid dir)))
+        (puthash sid t ids)))
+    ids))
 
 ;;;; JSON-RPC 2.0 over a holder (Codex app-server, ACP)
 

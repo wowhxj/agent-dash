@@ -73,6 +73,7 @@ Sessions recorded under OLD are shown and opened from NEW.  Set with
 (declare-function agent-dash-holder-dir "agent-dash-holder")
 (declare-function agent-dash-holder-alive-p "agent-dash-holder")
 (declare-function agent-dash-holder-find "agent-dash-holder")
+(declare-function agent-dash-holder-live-sids "agent-dash-holder")
 
 (defconst agent-dash--reference-regexp
   "@\\[[^]\n]*\\](agent-dash:\\([a-z]+\\):\\([^)\n]+\\))"
@@ -126,10 +127,21 @@ Sessions recorded under OLD are shown and opened from NEW.  Set with
                              (not (eq (agent-dash-session-state s) 'dead))))
             agent-dash--sessions))
 
+(defvar agent-dash-hub--agy-live-sids nil
+  "AGY holder IDs shared by the live checks during one redraw.")
+
 (defun agent-dash-hub-live-p (row)
   "Whether ROW has a live instance or an open chat."
-  (or (plist-get row :running)
-      (and (agent-dash-hub--chat (plist-get row :backend) (plist-get row :id)) t)))
+  (let ((backend (plist-get row :backend))
+        (id (plist-get row :id)))
+    (or (and (agent-dash-hub--chat backend id) t)
+        ;; AGY's history worker can spend minutes replaying prompts after
+        ;; sampling :running.  Check the holders at the time of display.
+        (if (eq backend 'agy)
+            (if agent-dash-hub--agy-live-sids
+                (gethash id agent-dash-hub--agy-live-sids)
+              (and (agent-dash-holder-find backend id) t))
+          (plist-get row :running)))))
 
 (setq agent-dash-summary-live-function #'agent-dash-hub-live-p)
 
@@ -273,6 +285,7 @@ Sessions recorded under OLD are shown and opened from NEW.  Set with
   "Debounce a source refresh after SESSION opens, closes or gets its native ID."
   (when (agent-dash-hub--open-p)
     (let ((backend (agent-dash-session-backend session)))
+      (when (eq backend 'agy) (agent-dash-hub--schedule-redisplay))
       (unless (gethash backend agent-dash-hub--lifecycle-pending)
         (puthash backend 'queued agent-dash-hub--lifecycle-pending)
         (unless (timerp agent-dash-hub--lifecycle-timer)
@@ -503,6 +516,9 @@ occupy more pixels than `string-width' predicts in graphical Emacs."
   "Redraw the hub, keeping point on the same row or its imported session."
   (let* ((replacements (make-hash-table :test #'equal))
          (all (agent-dash-hub--all replacements))
+         (agent-dash-hub--agy-live-sids
+          (when (plist-get (gethash 'agy agent-dash-hub--sources) :rows)
+            (agent-dash-holder-live-sids 'agy)))
          (key (get-text-property (point) 'agent-dash-key))
          (follow-source (plist-get agent-dash-hub--follow-import :source))
          (dest (plist-get agent-dash-hub--follow-import :target))
