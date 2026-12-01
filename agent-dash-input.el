@@ -219,7 +219,7 @@ Native commands return nil and are dispatched through the backend protocol."
                (princ "Client commands and backend-advertised commands/skills:\n\n")
                (dolist (entry entries)
                  (princ (format "/%s — %s\n" (car entry) (cdr entry))))
-               (princ "\nTAB: minibuffer completion. C-u TAB: refresh commands.\n")
+               (princ "\nTAB: complete / commands and @ references. C-u TAB: refresh commands.\n")
                (princ "@file: project files; @session: sessions across all agents.\n"))))
           ("new" (agent-dash-open backend (agent-dash-session-root session)))
           ("resume" (agent-dash-resume backend (agent-dash-session-root session)))

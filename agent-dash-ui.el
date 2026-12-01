@@ -832,11 +832,12 @@ Return the session."
    (t (agent-dash-toggle))))
 
 (defun agent-dash-tab ()
-  "Toggle the item at point, or complete in the composer."
+  "Complete composer input or toggle the transcript item at point."
   (interactive)
-  (if (agent-dash--in-input-p)
-      (agent-dash-complete-input current-prefix-arg)
-    (agent-dash-toggle)))
+  (cond
+   ((not (agent-dash--in-input-p)) (agent-dash-toggle))
+   ((agent-dash-input-context) (agent-dash-complete-input current-prefix-arg))
+   (t (completion-at-point))))
 
 (defun agent-dash-toggle ()
   "Fold or unfold the tool or thinking item at point."

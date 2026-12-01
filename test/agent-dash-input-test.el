@@ -48,6 +48,34 @@
    (goto-char (point-min))
    (should-not (agent-dash-input-context))))
 
+(ert-deftest agent-dash-input-test-tab-dispatches-completion ()
+  (agent-dash-input-test-with-chat
+   (let* ((current-prefix-arg '(4)) picked toggled completed
+          (completion-at-point-functions
+           (append completion-at-point-functions
+                   (list (lambda ()
+                           (list agent-dash--input-start (point) '("keyword"))))))
+          (completion-in-region-function
+           (lambda (start end table &optional _predicate)
+             (setq completed (all-completions (buffer-substring start end) table)))))
+     (cl-letf (((symbol-function 'agent-dash-complete-input)
+                (lambda (prefix)
+                  (should (equal prefix '(4)))
+                  (push (plist-get (agent-dash-input-context) :kind) picked)))
+               ((symbol-function 'agent-dash-toggle) (lambda () (setq toggled t))))
+       (dolist (input '("/" "@" "@session" "@key"))
+         (agent-dash--set-input input)
+         (agent-dash-tab))
+       (should (equal (nreverse picked) '(slash file session file)))
+       (should-not completed)
+       (agent-dash--set-input "key")
+       (agent-dash-tab)
+       (should (equal completed '("keyword")))
+       (agent-dash-emit session '(:type user :id "u" :text "earlier prompt"))
+       (goto-char (point-min))
+       (agent-dash-tab)
+       (should toggled)))))
+
 (ert-deftest agent-dash-input-test-minibuffer-metadata-and-orderless ()
   (let ((before completion-styles))
     (cl-letf (((symbol-function 'completing-read)

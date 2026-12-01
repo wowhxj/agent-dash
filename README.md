@@ -35,7 +35,7 @@ Chats run in the background and can survive closing their buffer or Emacs. `C-c 
 | Key | Action |
 |---|---|
 | `RET` / `Shift-RET` | Send / insert newline |
-| `TAB` | Complete `/` commands and `@` session references in the composer; toggle items elsewhere |
+| `TAB` | Complete `/` commands, `@` files and `@session` references. For other composer text, use Emacs completion (including Corfu and Cape when configured). In the transcript, toggle items. |
 | `M-p` / `M-n` | Previous / next input |
 | `C-c C-k` | Interrupt the current run |
 | `C-c C-s` | Steer the running DSH session; stage steering for other supported backends |
