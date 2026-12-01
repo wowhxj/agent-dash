@@ -184,14 +184,14 @@ Nil uses the server default.  Resumed sessions keep their saved mode."
   (expand-file-name "agent-dash-agy-images.py" (file-name-directory load-file-name))
   "Reader for embedded images omitted by Antigravity's ACP replay.")
 
-(defun agent-dash-agy--native-prompts (id)
-  "Read the ordered native prompts and embedded images of ID, when available."
+(defun agent-dash-agy--native-prompts (id &optional text-only)
+  "Read the ordered native prompts of ID, omitting images when TEXT-ONLY."
   (when-let* ((file (agent-dash-agy--native-file id))
               (python (executable-find "python3")))
     (with-temp-buffer
       (when (eq 0 (process-file python nil (list (current-buffer) nil) nil
                                 "-B" agent-dash-agy--images-reader file
-                                (number-to-string agent-dash-image-max-bytes)))
+                                (number-to-string (if text-only 0 agent-dash-image-max-bytes))))
         (agent-dash-json-read (buffer-string))))))
 
 (defun agent-dash-agy--restore-images (session id &optional allow-prefix)
@@ -325,8 +325,9 @@ With ALLOW-PREFIX, the holder might still be replaying later prompts."
     (if (and root (not (file-remote-p root)) (file-directory-p root))
         root temporary-file-directory)))
 
-(defun agent-dash-agy--transcript (command row &optional timeout)
-  "Read Antigravity ROW, waiting at most TIMEOUT seconds for ACP COMMAND."
+(defun agent-dash-agy--transcript (command row &optional listing-deadline)
+  "Read Antigravity ROW through ACP COMMAND or a live holder.
+With LISTING-DEADLINE, prefer native user prompts and bound ACP replay time."
   (let* ((id (plist-get row :id))
          (root (agent-dash-agy--history-root row))
          (holder (agent-dash-holder-find 'agy id)))
@@ -344,20 +345,30 @@ With ALLOW-PREFIX, the holder might still be replaying later prompts."
                 (setcdr (car turns) (concat (cdar turns) text))
               (push (cons role text) turns))))
         (nreverse turns)))
-     ((not (plist-get row :empty))
-      (agent-dash-acp-transcript command id root timeout)))))
+     ((plist-get row :empty) nil)
+     ((not listing-deadline)
+      (agent-dash-acp-transcript command id root nil))
+     ((when-let* ((prompts (ignore-errors (agent-dash-agy--native-prompts id t))))
+        (mapcar (lambda (prompt) (cons 'user (agent-dash-jget prompt "text"))) prompts)))
+     (t
+      (let ((remaining (- listing-deadline (float-time))))
+        (if (> remaining 0)
+            (agent-dash-acp-transcript command id root (min 8 remaining))
+          (error "AGY session listing ran out of time for ACP replay")))))))
 
 (cl-defmethod agent-dash-backend-sessions ((_ (eql agy)) root)
   "List saved Antigravity sessions for ROOT with their first and last user prompts."
   (when-let* ((rows (agent-dash-agy--sessions root)))
-    (let ((command (agent-dash-agy--command)))
+    (let ((command (agent-dash-agy--command))
+          ;; Leave room for inventory and native reads inside the worker timeout.
+          (listing-deadline (+ (float-time) 12)))
       (mapcar
        (lambda (row)
          (condition-case err
              (let ((users (seq-filter
                            (lambda (turn) (and (eq (car turn) 'user)
                                                (not (string-blank-p (cdr turn)))))
-                           (agent-dash-agy--transcript command row 8))))
+                           (agent-dash-agy--transcript command row listing-deadline))))
                (if users (append row (list :first (cdar users) :last (cdr (car (last users)))))
                  row))
            (error

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read embedded user images from an Antigravity v1 trajectory database."""
+"""Read user prompts and embedded images from an Antigravity v1 trajectory database."""
 import base64
 from contextlib import closing
 import json
@@ -64,7 +64,7 @@ def prompts(path, limit):
             for field, data in fields(prompt):
                 if field == 2:
                     text = data.decode('utf-8')
-                elif field == 9:
+                elif field == 9 and limit > 0:
                     # Embedded image bytes are field 2. Emacs validates the MIME signature.
                     raw = dict(fields(data)).get(2, b'')
                     if 0 < len(raw) <= limit:
