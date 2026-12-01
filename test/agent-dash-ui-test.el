@@ -23,6 +23,43 @@
   "Return the chat transcript without the editable composer."
   (buffer-substring-no-properties (point-min) agent-dash--transcript-end))
 
+(ert-deftest agent-dash-ui-test-message-timestamps ()
+  "Show timestamps for prompts and completed replies only."
+  (agent-dash-ui-test-with-chat
+   (let ((agent-dash-replaying t))
+     (agent-dash-emit session '(:type user :id "old" :text "old prompt")))
+   (should-not (plist-get (agent-dash-item session "old") :timestamp))
+   (agent-dash-emit session '(:type run :state running))
+   (agent-dash-emit session
+                    '(:type user :id "u" :text "prompt" :timestamp 1700000001))
+   (agent-dash-emit session
+                    '(:type assistant :id "p" :text "preamble" :final t
+                            :timestamp 1700000002))
+   (agent-dash-emit session
+                    '(:type tool :id "t" :name "test" :timestamp 1700000003))
+   (agent-dash-emit session
+                    '(:type assistant :id "a" :thinking "plan" :text "partial"))
+   (agent-dash-emit session
+                    '(:type assistant :id "a" :text "answer" :final t
+                            :timestamp 1700000004))
+   (let ((prompt-time (format-time-string "[%Y-%m-%d %H:%M:%S]" 1700000001))
+         (answer-time (format-time-string "[%Y-%m-%d %H:%M:%S]" 1700000004))
+         (stamp-pattern "\\[[0-9-]+ [0-9:]+\\]"))
+     (should (= 1 (how-many stamp-pattern (point-min) agent-dash--transcript-end)))
+     (agent-dash-emit session '(:type run :state idle :outcome ended))
+     (should (= 2 (how-many stamp-pattern (point-min) agent-dash--transcript-end)))
+     (agent-dash-refresh-chat)
+     (let ((text (agent-dash-ui-test-transcript)))
+       (should (string-search (concat "You: prompt\n" prompt-time) text))
+       (should (string-search (concat "Fake: answer\n" answer-time) text)))
+     (should (= 2 (how-many stamp-pattern (point-min) agent-dash--transcript-end)))
+     (agent-dash-emit session '(:type run :state running))
+     (agent-dash-emit session '(:type user :id "u2" :text "another prompt"))
+     (agent-dash-emit session '(:type assistant :id "a2" :text "interrupted" :final t))
+     (agent-dash-emit session '(:type run :state idle :outcome cancelled))
+     (should-not (plist-get (agent-dash-item session "a2") :reply))
+     (should (= 3 (how-many stamp-pattern (point-min) agent-dash--transcript-end))))))
+
 (ert-deftest agent-dash-ui-test-new-session-creates-directory ()
   (let* ((temp-root (make-temp-file "agent-dash-ui-" t))
          (default-directory (file-name-as-directory temp-root))

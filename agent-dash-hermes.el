@@ -89,7 +89,9 @@
                          (string-trim-left text)))
                    (not (string-search "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]" text)))
           (list :role role :text text :images images
-                :time (agent-dash-jget message "timestamp")))))
+                :time (agent-dash-jget message "timestamp")
+                :reply (and (equal role "assistant")
+                            (equal (agent-dash-jget message "finish_reason") "stop"))))))
     (agent-dash-sqlite-rows
      file (concat "SELECT * FROM messages WHERE session_id=" (agent-dash-sqlite-quote id)
                   " ORDER BY timestamp, rowid")))))
@@ -144,12 +146,18 @@ Read the native index when present; ACP listing alone omits CLI history."
          (cwd (if (and root (not (file-remote-p root)) (file-directory-p root))
                   root temporary-file-directory))
          (id (plist-get row :id))
-         (session (agent-dash-session-create 'hermes cwd)))
+         (session (agent-dash-session-create 'hermes cwd))
+         (agent-dash-replaying t))
     (if-let* ((index (agent-dash-hermes--index)))
         (dolist (message (agent-dash-hermes--saved-messages index id))
-          (agent-dash-emit session (list :type (intern (plist-get message :role))
-                                         :text (plist-get message :text)
-                                         :images (plist-get message :images))))
+          (let* ((time (plist-get message :time))
+                 (timestamp (if (numberp time) (float time) (agent-dash-iso-seconds time))))
+            (agent-dash-emit session
+                             (append (list :type (intern (plist-get message :role))
+                                           :text (plist-get message :text)
+                                           :images (plist-get message :images)
+                                           :reply (plist-get message :reply))
+                                     (when timestamp (list :timestamp timestamp))))))
       (agent-dash-acp-load-history session (agent-dash-hermes--command) id cwd))
     session))
 

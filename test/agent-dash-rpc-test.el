@@ -59,6 +59,36 @@
        (should (equal (plist-get params :expectedTurnId) "turn1"))
        (should (equal (plist-get params :threadId) "T1"))))))
 
+(ert-deftest agent-dash-codex-test-message-time-and-phase ()
+  (agent-dash-rpc-test-capture
+   (let ((session (agent-dash-session-create 'codex "/tmp")))
+     (agent-dash-rpc-test-feed
+      #'agent-dash-codex--record session
+      "{\"id\":\"old\",\"result\":{\"thread\":{\"id\":\"T\",\"turns\":[{\"items\":[{\"type\":\"agentMessage\",\"id\":\"legacy\",\"text\":\"Legacy\"},{\"type\":\"agentMessage\",\"id\":\"saved\",\"text\":\"Saved\",\"phase\":\"final_answer\",\"completedAtMs\":12500}]}]}}}"
+      "{\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn1\"}}}"
+      "{\"method\":\"item/started\",\"params\":{\"startedAtMs\":20125,\"item\":{\"type\":\"userMessage\",\"id\":\"u\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}}"
+      "{\"method\":\"item/completed\",\"params\":{\"completedAtMs\":20250,\"item\":{\"type\":\"userMessage\",\"id\":\"u\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}}"
+      "{\"method\":\"item/completed\",\"params\":{\"completedAtMs\":21000,\"item\":{\"type\":\"agentMessage\",\"id\":\"c\",\"phase\":\"commentary\",\"text\":\"Working\"}}}"
+      "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"id\":\"p\",\"phase\":\"partial_answer\",\"text\":\"Part\"}}}"
+      "{\"method\":\"item/started\",\"params\":{\"startedAtMs\":22000,\"item\":{\"type\":\"agentMessage\",\"id\":\"f\",\"phase\":\"final_answer\",\"text\":\"\"}}}")
+     (should-not (plist-get (agent-dash-item session "legacy") :timestamp))
+     (should (= (plist-get (agent-dash-item session "saved") :timestamp) 12.5))
+     (should (plist-get (agent-dash-item session "saved") :reply))
+     (should (= (plist-get (agent-dash-item session "u") :timestamp) 20.125))
+     (dolist (id '("c" "p"))
+       (let ((item (agent-dash-item session id)))
+         (should (plist-get item :intermediate))
+         (should-not (plist-get item :process))
+         (should-not (plist-get item :reply))))
+     (should-not (plist-get (agent-dash-item session "f") :final))
+     (should-not (plist-get (agent-dash-item session "f") :timestamp))
+     (agent-dash-rpc-test-feed
+      #'agent-dash-codex--record session
+      "{\"method\":\"item/completed\",\"params\":{\"completedAtMs\":23250,\"item\":{\"type\":\"agentMessage\",\"id\":\"f\",\"phase\":\"final_answer\",\"text\":\"Done\"}}}")
+     (should (= (plist-get (agent-dash-item session "f") :timestamp) 23.25))
+     (should (plist-get (agent-dash-item session "f") :reply))
+     (should (eq (agent-dash-session-state session) 'running)))))
+
 (ert-deftest agent-dash-codex-test-approvals ()
   (agent-dash-rpc-test-capture
    (let ((s (agent-dash-session-create 'codex "/tmp")))

@@ -77,7 +77,10 @@
    (agent-dash-emit session '(:type assistant :id "a1" :text "He"))
    (agent-dash-emit session '(:type assistant :id "a1" :text "Hello"))
    (agent-dash-emit session '(:type assistant :id "a1" :text "Hello!" :final t))
-   (should (equal (agent-dash-test-transcript) "\nYou: hi\n\nFake: Hello!\n"))
+   (should (equal (agent-dash-test-transcript)
+                  (concat "\nYou: hi\n"
+                          (agent-dash--item-timestamp (agent-dash-item session "u1"))
+                          "\nFake: Hello!\n")))
    (should (equal (agent-dash--input) "draft"))
    (should (= (point) (point-max)))))
 
@@ -85,7 +88,10 @@
   (agent-dash-test-with-chat
    (agent-dash-emit session '(:type user :id "u1" :text "hi"))
    (agent-dash-emit session '(:type user :id "u1" :text "hi"))
-   (should (equal (agent-dash-test-transcript) "\nYou: hi\n\n"))
+   (should (equal (agent-dash-test-transcript)
+                  (concat "\nYou: hi\n"
+                          (agent-dash--item-timestamp (agent-dash-item session "u1"))
+                          "\n")))
    (should (= 1 (length (agent-dash-session-items session))))))
 
 (ert-deftest agent-dash-test-tool-folds ()

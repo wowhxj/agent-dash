@@ -305,7 +305,8 @@ With ALLOW-PREFIX, the holder might still be replaying later prompts."
 
 (defun agent-dash-agy--holder-history (session holder)
   "Populate SESSION with conversation items from the live HOLDER log."
-  (let ((file (expand-file-name "out.jsonl" holder)))
+  (let ((file (expand-file-name "out.jsonl" holder))
+        (agent-dash-replaying t))
     (with-temp-buffer
       (when (file-readable-p file)
         (insert-file-contents file)

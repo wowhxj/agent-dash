@@ -54,19 +54,37 @@
     ((or "failed" "declined") 'error)
     (_ 'running)))
 
-(defun agent-dash-codex--item (session item)
-  "Emit the event of Codex thread ITEM for SESSION."
+(defun agent-dash-codex--message-time (item params field)
+  "Return a timestamp plist from millisecond FIELD of ITEM or PARAMS."
+  (let ((ms (or (agent-dash-jget item field) (agent-dash-jget params field))))
+    (when (and (numberp ms) (>= ms 0))
+      (list :timestamp (/ ms 1000.0)))))
+
+(defun agent-dash-codex--item (session item &optional method params)
+  "Emit Codex thread ITEM for SESSION.
+METHOD and PARAMS describe a live notification when supplied."
   (let ((id (agent-dash-jget item "id")))
     (pcase (agent-dash-jget item "type")
       ("userMessage"
-       (agent-dash-emit session (list :type 'user :id id
-                                      :text (agent-dash-codex--input-text
-                                             (agent-dash-jget item "content"))
-                                      :images (agent-dash-images-from-blocks
-                                               (agent-dash-jget item "content") t))))
+       (agent-dash-emit
+        session (append (list :type 'user :id id
+                              :text (agent-dash-codex--input-text
+                                     (agent-dash-jget item "content"))
+                              :images (agent-dash-images-from-blocks
+                                       (agent-dash-jget item "content") t))
+                        (agent-dash-codex--message-time item params "startedAtMs"))))
       ("agentMessage"
-       (agent-dash-emit session (list :type 'assistant :id id :final t
-                                      :text (or (agent-dash-jget item "text") ""))))
+       (let ((phase (agent-dash-jget item "phase"))
+             (final (not (equal method "item/started"))))
+         (agent-dash-emit
+          session (append (list :type 'assistant :id id :final final
+                                :text (or (agent-dash-jget item "text") ""))
+                          (when final
+                            (agent-dash-codex--message-time item params "completedAtMs"))
+                          (pcase phase
+                            ((or "commentary" "partial_answer")
+                             '(:intermediate t :reply nil))
+                            ("final_answer" (when final '(:intermediate nil :reply t))))))))
       ("imageGeneration"
        (let* ((path (agent-dash-jget item "savedPath"))
               (result (agent-dash-jget item "result"))
@@ -80,8 +98,9 @@
                               (condition-case nil (agent-dash-image-from-file path) (error nil)))
                          (list :data data :mime-type mime
                                :file path :ask-file (and path t) :name "generated image"))))
-         (agent-dash-emit session (list :type 'assistant :id id :text "" :final t
-                                        :images (list image)))))
+         (agent-dash-emit
+          session (append (list :type 'assistant :id id :text "" :final t :images (list image))
+                          (agent-dash-codex--message-time item params "completedAtMs")))))
       ("reasoning"
        (let ((text (string-join (or (agent-dash-jget item "summary")
                                     (agent-dash-jget item "content"))
@@ -126,8 +145,9 @@
   (when-let* ((name (agent-dash-jget thread "name")))
     (agent-dash-emit session (list :type 'meta :title name)))
   (dolist (turn (agent-dash-jget thread "turns"))
-    (dolist (item (agent-dash-jget turn "items"))
-      (agent-dash-codex--item session item))))
+    (let ((agent-dash-replaying t))
+      (dolist (item (agent-dash-jget turn "items"))
+        (agent-dash-codex--item session item)))))
 
 (defun agent-dash-codex--append (session key params)
   "Append the delta in PARAMS to SESSION's text KEY of its item.
@@ -202,7 +222,7 @@ Return (ITEM-ID . WHOLE-TEXT)."
                                                       "failed")) 'error)
                                           (t 'ended)))))
         ((or "item/started" "item/completed")
-         (agent-dash-codex--item session (agent-dash-jget params "item")))
+         (agent-dash-codex--item session (agent-dash-jget params "item") method params))
         ("item/agentMessage/delta"
          (let ((text (agent-dash-codex--append session :texts params)))
            (agent-dash-emit session (list :type 'assistant :id (car text) :text (cdr text)))))
@@ -444,7 +464,7 @@ Return (ITEM-ID . WHOLE-TEXT)."
 
 (defun agent-dash-codex--dialogue (id &optional session)
   "Read ID's dialogue, populating SESSION with images when supplied."
-  (let (turns)
+  (let ((agent-dash-replaying t) turns)
     (dolist (turn (agent-dash-jget (agent-dash-holder-oneshot
                                     (agent-dash-codex--command)
                                     `(("initialize" . ,agent-dash-codex--client)

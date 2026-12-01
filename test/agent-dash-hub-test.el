@@ -789,6 +789,29 @@
    (should (eq (car (car agent-dash-fake-calls)) 'start))
    (let ((agent-dash--quitting t)) (kill-buffer (agent-dash-session-buffer (car agent-dash--sessions))))))
 
+(ert-deftest agent-dash-hub-test-details-timestamps ()
+  (agent-dash-hub-test-with-hub
+   (let ((reads 0))
+     (cl-letf (((symbol-function 'agent-dash-backend-history-items)
+                (lambda (backend _row)
+                  (cl-incf reads)
+                  (let ((session (agent-dash-session-create backend temporary-file-directory)))
+                    (dolist (item '((:type user :text "prompt" :timestamp 1700000001)
+                                    (:type assistant :text "progress" :timestamp 1700000002)
+                                    (:type assistant :text "reply" :timestamp 1700000003 :reply t)))
+                      (agent-dash-emit session item))
+                    session))))
+       (agent-dash-hub--goto "fake:s1-aaaaaaaa")
+       (agent-dash-hub-details)
+       (with-current-buffer "*agent-dash details*"
+         (let ((pattern "\\[[0-9-]+ [0-9:]+\\]"))
+           (should (= (how-many pattern (point-min) (point-max)) 2))
+           (agent-dash-hub--details-render 24)
+           (should (= (how-many pattern (point-min) (point-max)) 2)))
+         (agent-dash-hub-details-copy)
+         (should (equal (current-kill 0) "User: prompt\n\nAssistant: progress\n\nAssistant: reply")))
+       (should (= reads 1))))))
+
 (ert-deftest agent-dash-hub-test-details-markdown ()
   (with-temp-buffer
     (setq agent-dash-hub--details-row '(:backend agy))
@@ -894,7 +917,9 @@
                (should (string-match-p "User: question of s1-aaaaaaaa\n\nAgent: answer" sent))
                (agent-dash-emit session (list :type 'user :id "u" :text sent))
                (should (equal (buffer-substring-no-properties (point-min) agent-dash--transcript-end)
-                              "\nYou: see @[fix the parser](agent-dash:fake:s1-aaaaaaaa)\n\n"))))
+                              (concat "\nYou: see @[fix the parser](agent-dash:fake:s1-aaaaaaaa)\n"
+                                      (agent-dash--item-timestamp (agent-dash-item session "u"))
+                                      "\n")))))
          (let ((agent-dash--quitting t)) (kill-buffer)))))))
 
 (ert-deftest agent-dash-hub-test-file-completion-bounds ()

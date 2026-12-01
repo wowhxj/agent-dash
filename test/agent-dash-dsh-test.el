@@ -160,10 +160,30 @@
                        (:address (:kind "session" :sessionId "fixture") :maxMessages 100
                                  :beforeSeq 2)))))))
 
+(ert-deftest agent-dash-dsh-test-history-reply-across-pages ()
+  (let ((pages
+         '((:hasMore t :records [(:event (:seq 4 :type "turn/end"
+                                               :data (:turn 1 :reason (:kind "completed"))))])
+           (:hasMore :false
+                     :records [(:event (:seq 1 :type "assistant/message" :time 1000
+                                             :data (:turn 1 :message (:content [(:type "text" :text "step")]))))
+                               (:event (:seq 2 :type "assistant/message" :time 2000
+                                             :data (:turn 1 :message (:content [(:type "text" :text "reply")]))))
+                               (:event (:seq 3 :type "assistant/message" :time 3000
+                                             :data (:turn 2 :message (:content [(:type "text" :text "live")]))))]))))
+    (cl-letf (((symbol-function 'agent-dash-dsh--call)
+               (lambda (&rest _)
+                 (agent-dash-json-read (json-serialize (pop pages) :false-object :false)))))
+      (let* ((session (agent-dash-backend-history-items 'dsh '(:id "fixture")))
+             (items (agent-dash-session-items session)))
+        (should (equal (mapcar (lambda (item) (plist-get item :reply)) items) '(nil t nil)))
+        (should (equal (mapcar (lambda (item) (plist-get item :timestamp)) items)
+                       '(1.0 2.0 3.0)))))))
+
 (ert-deftest agent-dash-dsh-test-turn ()
   (let ((s (agent-dash-session-create 'dsh "/tmp")))
     (dolist (f '("{\"type\":\"item\",\"value\":{\"type\":\"event\",\"event\":{\"seq\":1,\"type\":\"turn/start\",\"data\":{}}}}"
-                 "{\"type\":\"item\",\"value\":{\"type\":\"event\",\"event\":{\"seq\":2,\"type\":\"user/message\",\"data\":{\"message\":{\"id\":\"u1\",\"source\":{\"kind\":\"user\"},\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}}}}"
+                 "{\"type\":\"item\",\"value\":{\"type\":\"event\",\"event\":{\"seq\":2,\"time\":1700000001250,\"type\":\"user/message\",\"data\":{\"message\":{\"id\":\"u1\",\"source\":{\"kind\":\"user\"},\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}}}}"
                  "{\"type\":\"item\",\"value\":{\"type\":\"event\",\"event\":{\"seq\":3,\"type\":\"user/message\",\"data\":{\"message\":{\"id\":\"u2\",\"source\":{\"kind\":\"system\"},\"content\":[{\"type\":\"text\",\"text\":\"injected\"}]}}}}}"
                  "{\"type\":\"item\",\"value\":{\"type\":\"event\",\"event\":{\"seq\":4,\"type\":\"tool/call\",\"data\":{\"callId\":\"c1\",\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}}}}"
                  "{\"type\":\"item\",\"value\":{\"type\":\"event\",\"event\":{\"seq\":5,\"type\":\"tool/result\",\"data\":{\"message\":{\"callId\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"a\"}]}}}}}"
@@ -173,7 +193,7 @@
     (should (eq (agent-dash-session-state s) 'running))
     (should (equal (plist-get (agent-dash-item s "live-x") :text) "Do"))
     (dolist (f '("{\"type\":\"item\",\"value\":{\"type\":\"assistant-stream\",\"frame\":{\"type\":\"end\",\"attemptId\":\"x\"}}}"
-                 "{\"type\":\"item\",\"value\":{\"type\":\"event\",\"event\":{\"seq\":6,\"type\":\"assistant/message\",\"data\":{\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"reasoning\",\"text\":\"hm\"},{\"type\":\"text\",\"text\":\"Done\"}]}}}}}"
+                 "{\"type\":\"item\",\"value\":{\"type\":\"event\",\"event\":{\"seq\":6,\"time\":1700000004500,\"type\":\"assistant/message\",\"data\":{\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"reasoning\",\"text\":\"hm\"},{\"type\":\"text\",\"text\":\"Done\"}]}}}}}"
                  ;; A replayed snapshot repeats seqs; they are skipped.
                  "{\"type\":\"item\",\"value\":{\"type\":\"snapshot\",\"records\":[{\"event\":{\"seq\":2,\"type\":\"user/message\",\"data\":{\"message\":{\"id\":\"u1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}}}],\"projections\":{\"values\":{\"title\":\"T\",\"modelSelection\":{\"next\":{\"model\":\"ds\"}}}}}}"
                  "{\"type\":\"item\",\"value\":{\"type\":\"event\",\"event\":{\"seq\":7,\"type\":\"turn/end\",\"data\":{\"reason\":{\"kind\":\"cancelled\"}}}}}"))
@@ -184,7 +204,10 @@
     (let ((m (agent-dash-item s "live-x")))
       (should (equal (plist-get m :text) "Done"))
       (should (equal (plist-get m :thinking) "hm"))
-      (should (plist-get m :final)))
+      (should (plist-get m :final))
+      (should (= (plist-get m :timestamp) 1700000004.5))
+      (should-not (plist-get m :reply)))
+    (should (= (plist-get (agent-dash-item s "u1") :timestamp) 1700000001.25))
     (should (eq (plist-get (agent-dash-item s "c1") :status) 'success))
     (should (equal (plist-get (agent-dash-item s "s7") :text) "turn cancelled"))
     (should (eq (agent-dash-session-state s) 'idle))

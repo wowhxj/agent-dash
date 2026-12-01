@@ -91,27 +91,42 @@
   "Return the text of message CONTENT, a string or blocks."
   (if (stringp content) content (agent-dash-pi--blocks content "text" "text")))
 
-(defun agent-dash-pi--message (session message &optional id)
-  "Emit the events of complete Pi MESSAGE for SESSION, using ID if given."
-  (let ((id (or id (format "%s" (agent-dash-jget message "timestamp"))))
-        (content (agent-dash-jget message "content")))
+(defun agent-dash-pi--timestamp (message &optional entry)
+  "Return the time of Pi MESSAGE in seconds, falling back to its saved ENTRY."
+  (let ((milliseconds (agent-dash-jget message "timestamp")))
+    (if (numberp milliseconds)
+        (/ milliseconds 1000.0)
+      (agent-dash-iso-seconds (agent-dash-jget entry "timestamp")))))
+
+(defun agent-dash-pi--message (session message &optional id entry)
+  "Emit the events of complete Pi MESSAGE for SESSION with optional ID and saved ENTRY."
+  (let ((id (or id (format "%s" (or (agent-dash-jget message "timestamp")
+                                    (agent-dash-jget entry "id")))))
+        (content (agent-dash-jget message "content"))
+        (timestamp (agent-dash-pi--timestamp message entry)))
     (pcase (agent-dash-jget message "role")
       ("user"
-       (agent-dash-emit session (list :type 'user :id (concat "u" id)
-                                      :text (agent-dash-json-text content)
-                                      :images (agent-dash-images-from-blocks content t))))
+       (agent-dash-emit session (append (list :type 'user :id (concat "u" id)
+                                              :text (agent-dash-json-text content)
+                                              :images (agent-dash-images-from-blocks content t))
+                                        (when timestamp (list :timestamp timestamp)))))
       ("assistant"
        (let ((text (agent-dash-pi--blocks content "text" "text"))
              (thinking (agent-dash-pi--blocks content "thinking" "thinking"))
              (images (agent-dash-images-from-blocks content)))
          (unless (and (string-empty-p text) (string-empty-p thinking) (not images))
-           (agent-dash-emit session (list :type 'assistant :id (concat "a" id)
-                                          :text text :thinking thinking :images images :final t
-                                          :process (seq-some
-                                                    (lambda (b)
-                                                      (equal (agent-dash-jget b "type")
-                                                             "toolCall"))
-                                                    content))))
+           (let ((process (seq-some (lambda (b) (equal (agent-dash-jget b "type") "toolCall"))
+                                    content)))
+             (agent-dash-emit session
+                              (append (list :type 'assistant :id (concat "a" id)
+                                            :text text :thinking thinking :images images :final t
+                                            :process process)
+                                      (when timestamp (list :timestamp timestamp))
+                                      (when (and agent-dash-replaying (not process)
+                                                 (or (not (string-blank-p text)) images)
+                                                 (equal "stop"
+                                                        (agent-dash-jget message "stopReason")))
+                                        (list :reply t))))))
          (dolist (block content)
            (when (equal (agent-dash-jget block "type") "toolCall")
              (agent-dash-emit session
@@ -342,9 +357,10 @@
       (agent-dash-emit session '(:type run :state running)))
     (agent-dash-pi--refresh-stats session)))
 
-(defun agent-dash-pi--branch-messages (entries leaf-id)
+(defun agent-dash-pi--branch-messages (entries leaf-id &optional with-entries)
   "Return chronological messages on LEAF-ID's branch of ENTRIES.
-Keep pre-compaction messages, but never replay abandoned branches."
+With WITH-ENTRIES, return their containing entries.  Keep pre-compaction
+messages and skip abandoned branches."
   (let ((by-id (make-hash-table :test #'equal))
         (seen (make-hash-table :test #'equal)) messages)
     (dolist (entry entries) (puthash (agent-dash-jget entry "id") entry by-id))
@@ -353,7 +369,7 @@ Keep pre-compaction messages, but never replay abandoned branches."
       (puthash leaf-id t seen)
       (let ((entry (gethash leaf-id by-id)))
         (when (equal (agent-dash-jget entry "type") "message")
-          (push (agent-dash-jget entry "message") messages))
+          (push (if with-entries entry (agent-dash-jget entry "message")) messages))
         (setq leaf-id (agent-dash-jget entry "parentId"))))
     messages))
 
@@ -364,10 +380,13 @@ Keep pre-compaction messages, but never replay abandoned branches."
    (lambda (ok data error)
      (cond
       (ok
-       (dolist (message (if context-only (agent-dash-jget data "messages")
-                          (agent-dash-pi--branch-messages
-                           (agent-dash-jget data "entries") (agent-dash-jget data "leafId"))))
-         (agent-dash-pi--message session message))
+       (let ((agent-dash-replaying t))
+         (if context-only
+             (dolist (message (agent-dash-jget data "messages"))
+               (agent-dash-pi--message session message))
+           (dolist (entry (agent-dash-pi--branch-messages
+                           (agent-dash-jget data "entries") (agent-dash-jget data "leafId") t))
+             (agent-dash-pi--message session (agent-dash-jget entry "message") nil entry))))
        (agent-dash-set-data session :history-loaded t)
        (agent-dash-pi--refresh-stats session))
       ((not context-only)
@@ -711,17 +730,25 @@ Never kill a busy/unsaved session or launch before the old holder has exited."
       (let ((role (agent-dash-jget entry "message" "role")))
         (when (and (equal (agent-dash-jget entry "type") "message")
                    (member role '("user" "assistant")))
-          (let* ((content (agent-dash-jget entry "message" "content"))
+          (let* ((message (agent-dash-jget entry "message"))
+                 (content (agent-dash-jget message "content"))
                  (text (agent-dash-pi--blocks-text content)))
             (if session
-                (push (list :type (intern role) :text text
-                            :images (agent-dash-images-from-blocks content (equal role "user")))
+                (push (append (list :type (intern role) :text text
+                                    :images (agent-dash-images-from-blocks
+                                             content (equal role "user")))
+                              (when-let* ((time (agent-dash-pi--timestamp message entry)))
+                                (list :timestamp time
+                                      :reply (and (equal role "assistant")
+                                                  (equal (agent-dash-jget message "stopReason")
+                                                         "stop")))))
                       turns)
               (unless (string-blank-p text)
                 (push (cons (intern role) text) turns))))))
       (setq entry (gethash (agent-dash-jget entry "parentId") by-id)))
     (if session
-        (dolist (turn turns session) (agent-dash-emit session turn))
+        (let ((agent-dash-replaying t))
+          (dolist (turn turns session) (agent-dash-emit session turn)))
       turns)))
 
 (cl-defmethod agent-dash-backend-transcript ((_ (eql pi)) id)

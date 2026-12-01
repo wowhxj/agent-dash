@@ -1851,6 +1851,8 @@ Candidates keep the list order and show the table header as their group."
 (defvar-local agent-dash-hub--details-images nil
   "Image lists aligned with the cached conversation turns.")
 (defvar-local agent-dash-hub--details-turns nil "Cached (ROLE . TEXT) list, or an error string.")
+(defvar-local agent-dash-hub--details-times nil
+  "Message timestamp strings aligned with the cached conversation turns.")
 (defvar-local agent-dash-hub--details-width nil)
 (defvar-local agent-dash-hub--details-expanded nil "Whether the metadata is shown.")
 
@@ -1869,8 +1871,8 @@ Candidates keep the list order and show the table header as their group."
               (nreverse (cons line rows))))
           (split-string text "\n")))
 
-(defun agent-dash-hub--bubble (role text width &optional images)
-  "Insert TEXT and IMAGES of ROLE as a chat bubble in a window WIDTH wide."
+(defun agent-dash-hub--bubble (role text width &optional images timestamp)
+  "Insert a chat bubble for ROLE at WIDTH with TEXT, IMAGES and TIMESTAMP."
   (let* ((user (eq role 'user))
          (max-width (max 8 (min agent-dash-hub-message-width
                                 (floor (* (max 12 (- width 4))
@@ -1897,6 +1899,9 @@ Candidates keep the list order and show the table header as their group."
         (insert "\n")))
     (dolist (image images)
       (insert indent "  " (agent-dash-image-string image) "\n"))
+    (when timestamp
+      (let ((offset (if user (max 1 (- width (string-width timestamp) 2)) 2)))
+        (insert (make-string offset ?\s) timestamp "\n")))
     (insert "\n")))
 
 (defun agent-dash-hub--details-metadata ()
@@ -1931,6 +1936,7 @@ Candidates keep the list order and show the table header as their group."
                             (frame-width))))
          (turns agent-dash-hub--details-turns)
          (images agent-dash-hub--details-images)
+         (times agent-dash-hub--details-times)
          (id (plist-get row :id))
          (identity (format "%s · %s" (upcase (symbol-name (plist-get row :backend)))
                            (substring id 0 (min 8 (length id)))))
@@ -1963,7 +1969,7 @@ Candidates keep the list order and show the table header as their group."
         (insert (format "[读取对话失败：%s]\n" turns))
       (unless turns (insert "[没有可显示的用户/助手消息]\n"))
       (dolist (turn turns)
-        (agent-dash-hub--bubble (car turn) (cdr turn) width (pop images))))
+        (agent-dash-hub--bubble (car turn) (cdr turn) width (pop images) (pop times))))
     (goto-char (min position (point-max)))
     (set-buffer-modified-p nil)))
 
@@ -1990,7 +1996,7 @@ Candidates keep the list order and show the table header as their group."
                        (agent-dash-update-functions nil)
                        (history (agent-dash-backend-history-items backend row)))
                   (if history
-                      (let (turns images)
+                      (let (turns images times)
                         (dolist (item (agent-dash-session-items history))
                           (let ((role (plist-get item :type))
                                 (text (or (plist-get item :text) ""))
@@ -1998,8 +2004,12 @@ Candidates keep the list order and show the table header as their group."
                             (when (and (memq role '(user assistant))
                                        (or attachments (not (string-blank-p text))))
                               (push (cons role text) turns)
-                              (push attachments images))))
-                        (setq agent-dash-hub--details-images (nreverse images))
+                              (push attachments images)
+                              (push (when (or (eq role 'user) (plist-get item :reply))
+                                      (agent-dash--item-timestamp item))
+                                    times))))
+                        (setq agent-dash-hub--details-images (nreverse images)
+                              agent-dash-hub--details-times (nreverse times))
                         (nreverse turns))
                     (agent-dash-backend-transcript backend (plist-get row :id))))
               (error (error-message-string err)))))

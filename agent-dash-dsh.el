@@ -348,6 +348,11 @@ This runs on protocol input, never during display-only redraw."
           (push image images))))
     (nreverse images)))
 
+(defun agent-dash-dsh--timestamp (event)
+  "Return the Unix time of a durable DSH EVENT in seconds."
+  (let ((milliseconds (agent-dash-jget event "time")))
+    (when (numberp milliseconds) (/ milliseconds 1000.0))))
+
 (defun agent-dash-dsh--event (session event)
   "Translate DSH session EVENT into events of SESSION; skip seen seqs."
   (let ((seq (agent-dash-jget event "seq"))
@@ -361,12 +366,15 @@ This runs on protocol input, never during display-only redraw."
          (let ((message (or (agent-dash-jget data "message") data)))
            (when (member (agent-dash-jget message "source" "kind") '(nil "user"))
              (agent-dash-emit session
-                              (list :type 'user
-                                    :id (or (agent-dash-jget message "id") (format "s%s" seq))
-                                    :text (agent-dash-dsh--text
-                                           (agent-dash-jget message "content") "text")
-                                    :images (agent-dash-dsh--images
-                                             session (agent-dash-jget message "content")))))))
+                              (append (list :type 'user
+                                            :id (or (agent-dash-jget message "id")
+                                                    (format "s%s" seq))
+                                            :text (agent-dash-dsh--text
+                                                   (agent-dash-jget message "content") "text")
+                                            :images (agent-dash-dsh--images
+                                                     session (agent-dash-jget message "content")))
+                                      (when-let* ((time (agent-dash-dsh--timestamp event)))
+                                        (list :timestamp time)))))))
         ("assistant/message"
          (let* ((blocks (agent-dash-jget data "message" "content"))
                 ;; The streamed preview becomes the final message in place.
@@ -378,8 +386,13 @@ This runs on protocol input, never during display-only redraw."
                  (images (agent-dash-dsh--images session blocks)))
              (unless (and (string-empty-p text) (string-empty-p thinking) (not images)
                           (not (agent-dash-item session id)))
-               (agent-dash-emit session (list :type 'assistant :id id :text text
-                                              :thinking thinking :images images :final t))))))
+               (agent-dash-emit session
+                                (append (list :type 'assistant :id id :text text
+                                              :thinking thinking :images images :final t
+                                              :intermediate
+                                              (eq (agent-dash-jget data "interrupted") t))
+                                        (when-let* ((time (agent-dash-dsh--timestamp event)))
+                                          (list :timestamp time))))))))
         ("tool/call"
          (agent-dash-emit session (list :type 'tool
                                         :id (or (agent-dash-jget data "callId") (format "s%s" seq))
@@ -412,7 +425,10 @@ This runs on protocol input, never during display-only redraw."
                                           ((agent-dash-jget data "reason" "error") 'error)
                                           ((equal (agent-dash-jget data "reason" "kind")
                                                   "cancelled") 'cancelled)
-                                          (t 'ended))))
+                                          (t 'ended))
+                                :reply-incomplete
+                                (not (member (agent-dash-jget data "reason" "kind")
+                                             '(nil "completed")))))
          (let ((kind (agent-dash-jget data "reason" "kind")))
            (unless (member kind '(nil "completed"))
              (agent-dash-emit session
@@ -893,12 +909,15 @@ This runs on protocol input, never during display-only redraw."
       (let* ((blocks (agent-dash-jget message "content"))
              (text (agent-dash-dsh--text blocks "text")))
         (if session
-            (list :type role :text text :images (agent-dash-dsh--images session blocks))
+            (append (list :type role :text text :images (agent-dash-dsh--images session blocks))
+                    (when-let* ((time (agent-dash-dsh--timestamp event)))
+                      (list :timestamp time)))
           (unless (string-blank-p text) (cons role text)))))))
 
 (defun agent-dash-dsh--dialogue (id &optional session)
   "Read ID's dialogue in chronological order, including images for SESSION."
   (let ((address (list :kind "session" :sessionId id))
+        (completed (and session (make-hash-table :test #'eql)))
         (more t) before transcript)
     (while more
       (let* ((page (agent-dash-dsh--call
@@ -908,9 +927,19 @@ This runs on protocol input, never during display-only redraw."
              (records (agent-dash-jget page "records")))
         ;; Each page is chronological, and beforeSeq is exclusive.
         (dolist (record (reverse records))
-          (when-let* ((message (agent-dash-dsh--dialogue-message
-                                (agent-dash-jget record "event") session)))
-            (push message transcript)))
+          (let* ((event (agent-dash-jget record "event"))
+                 (type (agent-dash-jget event "type"))
+                 (turn (and completed (agent-dash-jget event "data" "turn"))))
+            (when (and turn (equal type "turn/end")
+                       (equal (agent-dash-jget event "data" "reason" "kind") "completed"))
+              (puthash turn t completed))
+            (when-let* ((message (agent-dash-dsh--dialogue-message event session)))
+              ;; In reverse log order the last assistant step consumes the turn marker.
+              (when (and turn (equal type "assistant/message") (gethash turn completed))
+                (remhash turn completed)
+                (unless (eq (agent-dash-jget event "data" "interrupted") t)
+                  (setq message (plist-put message :reply t))))
+              (push message transcript))))
         (setq more (agent-dash-jget page "hasMore"))
         (when more
           (let ((next (agent-dash-jget (car records) "event" "seq")))
@@ -918,7 +947,8 @@ This runs on protocol input, never during display-only redraw."
               (error "DSH history pagination did not advance for %s" id))
             (setq before next)))))
     (if session
-        (dolist (message transcript session) (agent-dash-emit session message))
+        (let ((agent-dash-replaying t))
+          (dolist (message transcript session) (agent-dash-emit session message)))
       transcript)))
 
 (cl-defmethod agent-dash-backend-transcript ((_ (eql dsh)) id)

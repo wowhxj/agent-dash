@@ -104,6 +104,11 @@
            (session (agent-dash-open 'claude temporary-file-directory))
            (sid (agent-dash-data session :sid))
            (dir (agent-dash-holder-dir 'claude sid))
+           (expected (concat "\nYou: hi\n"
+                             (format-time-string "[%Y-%m-%d %H:%M:%S]" 1767225601)
+                             "\nClaude: Hello\n"
+                             (format-time-string "[%Y-%m-%d %H:%M:%S]" 1767225602)
+                             "\n"))
            (transcript (lambda (s)
                          (with-current-buffer (agent-dash-session-buffer s)
                            (buffer-substring-no-properties (point-min) agent-dash--transcript-end)))))
@@ -116,15 +121,15 @@
               (agent-dash-send))
             (agent-dash-test-wait (lambda () (and (agent-dash-session-items session)
                                                   (eq (agent-dash-session-state session) 'idle))))
-            (should (equal (funcall transcript session) "\nYou: hi\n\nClaude: Hello\n"))
+            (should (equal (funcall transcript session) expected))
             (kill-buffer (agent-dash-session-buffer session))
             (should (agent-dash-holder-alive-p dir))
             (let ((again (agent-dash-open 'claude temporary-file-directory sid)))
               (agent-dash-test-wait
-               (lambda () (equal (funcall transcript again) "\nYou: hi\n\nClaude: Hello\n")))
+               (lambda () (equal (funcall transcript again) expected)))
               ;; Let the rest of the log replay; nothing may appear twice.
               (accept-process-output nil 0.3)
-              (should (equal (funcall transcript again) "\nYou: hi\n\nClaude: Hello\n"))
+              (should (equal (funcall transcript again) expected))
               (with-current-buffer (agent-dash-session-buffer again)
                 (cl-letf (((symbol-function 'yes-or-no-p) #'always))
                   (agent-dash-quit))))

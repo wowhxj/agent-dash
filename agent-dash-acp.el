@@ -112,10 +112,12 @@ A change of kind, or a tool call in between, starts a new item."
       ("agent_dash_user"
        (agent-dash-set-data session :kind 'user)
        (agent-dash-set-data session :seg (1+ (or (agent-dash-data session :seg) 0)))
-       (agent-dash-emit session (list :type 'user :id (agent-dash-jget record "id")
-                                      :text (agent-dash-jget record "text")
-                                      :images (agent-dash-images-from-blocks
-                                               (agent-dash-jget record "images"))))
+       (agent-dash-emit session (append (list :type 'user :id (agent-dash-jget record "id")
+                                              :text (agent-dash-jget record "text")
+                                              :images (agent-dash-images-from-blocks
+                                                       (agent-dash-jget record "images")))
+                                        (let ((time (agent-dash-jget record "timestamp")))
+                                          (when (numberp time) (list :timestamp (float time))))))
        (agent-dash-emit session '(:type run :state running)))
       ("agent_dash_exit"
        (agent-dash-emit session '(:type run :state dead))
@@ -146,7 +148,9 @@ A change of kind, or a tool call in between, starts a new item."
                (agent-dash-emit session '(:type run :state idle :outcome error))
                (agent-dash-emit session (list :type 'notice :level 'error :text error))))))
         ((equal method "session/update")
-         (agent-dash-acp-update session (agent-dash-jget params "update")))
+         (let ((agent-dash-replaying (or agent-dash-replaying
+                                         (agent-dash-data session :acp-loading))))
+           (agent-dash-acp-update session (agent-dash-jget params "update"))))
         ((equal method "session/request_permission")
          (let ((id (agent-dash-jget record "id")))
            (agent-dash-set-data session :options
@@ -188,11 +192,13 @@ Dispatch records to ON-RECORD when supplied."
                                                        "promptCapabilities" "image") t :false)))))
         (if (not resume-id)
             (agent-dash-holder-request session "session/new" (agent-dash-acp-place session))
-          ;; The agent replays the saved conversation as session updates.
+          ;; The agent replays the saved conversation before answering session/load.
+          (agent-dash-set-data session :acp-loading t)
           (agent-dash-holder-request
            session "session/load"
            (append (list :sessionId resume-id) (agent-dash-acp-place session))
            (lambda (_result error)
+             (agent-dash-set-data session :acp-loading nil)
              (unless error (agent-dash-holder-set-sid session resume-id)))))))))
 
 (defun agent-dash-acp-send (session text images)
@@ -205,7 +211,8 @@ Dispatch records to ON-RECORD when supplied."
          (blocks (mapcar (lambda (image) (list :type "image" :data (plist-get image :data)
                                                :mimeType (plist-get image :mime-type))) images)))
     (agent-dash-holder-log session (list :type "agent_dash_user" :id (agent-dash-uuid)
-                                         :text text :images (vconcat blocks)))
+                                         :text text :images (vconcat blocks)
+                                         :timestamp (float-time)))
     (agent-dash-holder-request
      session "session/prompt"
      (list :sessionId sid :prompt (vconcat (unless (string-empty-p text)
@@ -259,7 +266,8 @@ Dispatch records to ON-RECORD when supplied."
 (defun agent-dash-acp-history-record (session record)
   "Apply the conversation portion of ACP RECORD to a history SESSION."
   (when (equal (agent-dash-jget record "method") "session/update")
-    (let ((update (agent-dash-jget record "params" "update")))
+    (let ((agent-dash-replaying t)
+          (update (agent-dash-jget record "params" "update")))
       (pcase (agent-dash-jget update "sessionUpdate")
         ((or "user_message_chunk" "agent_message_chunk")
          (agent-dash-acp-update session update))

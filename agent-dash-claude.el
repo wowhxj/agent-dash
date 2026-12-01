@@ -81,8 +81,9 @@ CALLBACK, if non-nil, receives the response."
                      (hash-table-keys input) " "))
     ""))
 
-(defun agent-dash-claude--emit-assistant (session id final)
-  "Emit the assistant message ID of SESSION; FINAL when no block streams."
+(defun agent-dash-claude--emit-assistant (session id final &optional timestamp reply)
+  "Emit SESSION's assistant message ID with optional TIMESTAMP and REPLY flag.
+FINAL is non-nil when no block streams."
   (let* ((acc (gethash id (agent-dash-claude--table session :acc) '("" . "")))
          (partial (if (equal id (agent-dash-data session :live-id))
                       (or (agent-dash-data session :partial) '("" . ""))
@@ -91,8 +92,12 @@ CALLBACK, if non-nil, receives the response."
          (thinking (concat (cdr acc) (cdr partial)))
          (images (gethash id (agent-dash-claude--table session :image-acc))))
     (unless (and (string-empty-p text) (string-empty-p thinking) (not images))
-      (agent-dash-emit session (list :type 'assistant :id id :text text
-                                     :thinking thinking :images images :final final)))))
+      (agent-dash-emit session
+                       (append (list :type 'assistant :id id :text text
+                                     :thinking thinking :images images :final final)
+                               (when timestamp (list :timestamp timestamp))
+                               (when (and reply (or (not (string-blank-p text)) images))
+                                 (list :reply t)))))))
 
 (defun agent-dash-claude--stream (session event)
   "Apply streaming EVENT of SESSION."
@@ -142,7 +147,10 @@ CALLBACK, if non-nil, receives the response."
                                       (list :status 'running))))))))
     (puthash id acc acc-table)
     (agent-dash-set-data session :partial nil)
-    (agent-dash-claude--emit-assistant session id t)
+    (agent-dash-claude--emit-assistant
+     session id t (agent-dash-iso-seconds (agent-dash-jget event "timestamp"))
+     (and agent-dash-replaying
+          (equal (agent-dash-jget event "message" "stop_reason") "end_turn")))
     (when-let* ((model (agent-dash-jget event "message" "model")))
       (agent-dash-emit session (list :type 'meta :model model)))))
 
@@ -171,9 +179,12 @@ CALLBACK, if non-nil, receives the response."
           (agent-dash-emit session
                            (if (string-prefix-p "[Request interrupted" text)
                                (list :type 'notice :id uuid :text "interrupted")
-                             (list :type 'user :id uuid
-                                   :text (agent-dash-json-text content)
-                                   :images (agent-dash-images-from-blocks content t))))))))))
+                             (append (list :type 'user :id uuid
+                                           :text (agent-dash-json-text content)
+                                           :images (agent-dash-images-from-blocks content t))
+                                     (when-let* ((time (agent-dash-iso-seconds
+                                                        (agent-dash-jget event "timestamp"))))
+                                       (list :timestamp time)))))))))))
 
 (defun agent-dash-claude--permission (session event)
   "Turn can_use_tool control request EVENT of SESSION into a request event."
@@ -455,6 +466,7 @@ Recover the startup record for sessions opened before this feature loaded."
                         (expand-file-name (format "projects/*/%s.jsonl" id)
                                           agent-dash-claude-config-directory)))
                   (user-error "No saved Claude session %s" id)))
+        (agent-dash-replaying t)
         turns)
     (dolist (line (agent-dash-file-lines file))
       (let* ((entry (agent-dash-json-read line))
@@ -469,9 +481,17 @@ Recover the startup record for sessions opened before this feature loaded."
           (if session
               (let ((images (agent-dash-images-from-blocks content (eq role 'user))))
                 (agent-dash-emit session
-                                 (list :type role :images images
-                                       :text (if (and images (eq role 'user))
-                                                 (agent-dash-json-text content) text))))
+                                 (append (list :type role :images images
+                                               :text (if (and images (eq role 'user))
+                                                         (agent-dash-json-text content) text))
+                                         (when-let* ((time (agent-dash-iso-seconds
+                                                            (agent-dash-jget entry "timestamp"))))
+                                           (list :timestamp time
+                                                 :reply (and (eq role 'assistant)
+                                                             (member
+                                                              (agent-dash-jget entry "message"
+                                                                               "stop_reason")
+                                                              '("end_turn" "stop_sequence"))))))))
             (push (cons role text) turns)))))
     (if session session (nreverse turns))))
 

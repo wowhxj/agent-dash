@@ -129,6 +129,12 @@ The prompt history keeps the text as typed.")
 Details stay folded until explicitly opened by the user."
   (not (eq (plist-get item :folded) 'open)))
 
+(defun agent-dash--item-timestamp (item &optional face)
+  "Return ITEM's time on its own line, with optional background FACE."
+  (when-let* ((time (plist-get item :timestamp)))
+    (propertize (format-time-string "[%Y-%m-%d %H:%M:%S]" time)
+                'face (if face (list 'shadow face) 'shadow))))
+
 (defun agent-dash--item-body (session item)
   "Return the display body of timeline ITEM of SESSION."
   (let ((folded (agent-dash--item-folded-p item)))
@@ -144,10 +150,12 @@ Details stay folded until explicitly opened by the user."
                           (format " [%d image(s)]" (length (plist-get item :images))))
                         "\n")
                 'face 'agent-dash-user-face)
-               (agent-dash-images-string (plist-get item :images))))
+               (agent-dash-images-string (plist-get item :images))
+               (agent-dash--item-timestamp item 'agent-dash-user-face)))
       ('assistant
        (let ((thinking (plist-get item :thinking))
-             (text (or (plist-get item :text) "")))
+             (text (or (plist-get item :text) ""))
+             (images (plist-get item :images)))
          (concat
           (when (and thinking (not (string-blank-p thinking)))
             (propertize (if folded
@@ -158,7 +166,13 @@ Details stay folded until explicitly opened by the user."
           (unless (and (string-empty-p text) thinking (not (string-blank-p thinking)))
             (concat (agent-dash--label session)
                     (if (plist-get item :final) (agent-dash--markdown text) text)))
-          (agent-dash-images-string (plist-get item :images)))))
+          (agent-dash-images-string images)
+          (when-let* (((plist-get item :reply))
+                      ((not (or (agent-dash--process-p item)
+                                (plist-get item :intermediate))))
+                      ((or images (not (string-blank-p text))))
+                      (stamp (agent-dash--item-timestamp item)))
+            (concat (unless (or images (string-suffix-p "\n" text)) "\n") stamp)))))
       ('tool
        (let* ((status (plist-get item :status))
               (head (format "%s %s  %s"

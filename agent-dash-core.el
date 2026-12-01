@@ -386,13 +386,41 @@ find an early match without reading small files twice."
             (nconc (agent-dash-session-items session) (list item))))
     item))
 
+(defun agent-dash--finish-reply (session)
+  "Mark the last visible reply of SESSION's completed turn and return it."
+  (cl-loop for item in (reverse (agent-dash-session-items session))
+           for type = (plist-get item :type)
+           until (memq type '(user tool))
+           when (and (eq type 'assistant)
+                     (or (plist-get item :images)
+                         (not (string-blank-p (or (plist-get item :text) "")))))
+           return (when (and (plist-get item :final)
+                             (not (or (plist-get item :process)
+                                      (plist-get item :intermediate)
+                                      (plist-get item :reply))))
+                    (plist-put item :reply t))))
+
 (defun agent-dash-emit (session event)
-  "Apply unified EVENT to SESSION and notify the UI."
+  "Apply unified EVENT to SESSION and notify the UI.
+Message :timestamp values are Unix seconds.  For assistant items,
+:final marks a complete item and :reply identifies a final answer."
   (let ((item nil))
     (pcase (plist-get event :type)
       ((or 'user 'assistant 'tool 'notice)
-       (setq item (agent-dash--upsert session event)))
-      ('run (setf (agent-dash-session-state session) (plist-get event :state)))
+       (setq item (agent-dash--upsert session event))
+       (when (and (not agent-dash-replaying)
+                  (or (eq (plist-get item :type) 'user)
+                      (and (eq (plist-get item :type) 'assistant)
+                           (plist-get item :final)))
+                  (not (plist-get item :timestamp)))
+         (plist-put item :timestamp (float-time))))
+      ('run
+       (setf (agent-dash-session-state session) (plist-get event :state))
+       (when (and (eq (plist-get event :state) 'idle)
+                  (memq (plist-get event :outcome) '(ended nil))
+                  (not (or (plist-get event :snapshot)
+                           (plist-get event :reply-incomplete))))
+         (setq item (agent-dash--finish-reply session))))
       ('queue (setf (agent-dash-session-queue session)
                     (list :steering (plist-get event :steering)
                           :follow-up (plist-get event :follow-up))))
