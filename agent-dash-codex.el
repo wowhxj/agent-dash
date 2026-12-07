@@ -346,40 +346,98 @@ Return (ITEM-ID . WHOLE-TEXT)."
       (concat file ".zst")
     file))
 
+(defun agent-dash-codex--saved-text (payload &optional type)
+  "Extract text blocks from saved PAYLOAD, optionally restricted to TYPE."
+  (let ((content (agent-dash-jget payload "content")))
+    (if (listp content)
+        (mapconcat (lambda (block)
+                     (let ((text (agent-dash-jget block "text")))
+                       (if (and (stringp text)
+                                (or (not type) (equal (agent-dash-jget block "type") type)))
+                           text "")))
+                   content "")
+      "")))
+
+(defun agent-dash-codex--saved-user-text (payload &optional type)
+  "Return user text of TYPE in PAYLOAD after filtering injected context."
+  (let ((text (string-trim (agent-dash-codex--saved-text payload type))))
+    (unless (or (string-empty-p text) (string-match-p agent-dash-codex--injected text))
+      text)))
+
 (defun agent-dash-codex--prompt-record (line)
   "Return (TEXT . TIMESTAMP) if LINE is a real Codex user message."
   (when (string-match-p "\"role\"[ \t]*:[ \t]*\"user\"" line)
-    (let* ((record (agent-dash-json-read line))
-           (payload (agent-dash-jget record "payload"))
-           (text (string-trim
-                  (mapconcat (lambda (c) (or (agent-dash-jget c "text") ""))
-                             (agent-dash-jget payload "content") ""))))
-      (when (and (equal (agent-dash-jget payload "role") "user")
-                 (not (string-empty-p text))
-                 (not (string-match-p agent-dash-codex--injected text)))
-        (cons text (agent-dash-jget record "timestamp"))))))
+    (when-let* ((record (ignore-errors (agent-dash-json-read line)))
+                (payload (agent-dash-jget record "payload"))
+                ((equal (agent-dash-jget payload "role") "user"))
+                (text (agent-dash-codex--saved-user-text payload)))
+      (cons text (agent-dash-jget record "timestamp")))))
+
+(defun agent-dash-codex--insert-compressed (file)
+  "Insert compressed rollout FILE into the current buffer if zstd is available."
+  (if-let* ((zstd (executable-find "zstd")))
+      (progn
+        (unless (eq 0 (call-process zstd nil t nil "-dc" "--" file))
+          (error "Cannot decompress Codex rollout %s" file))
+        t)
+    (push "Codex: zstd is needed to read compressed rollouts" agent-dash-history-warnings)
+    nil))
+
+(defun agent-dash-codex--bootstrap-record (line)
+  "Classify LINE as session metadata or another known setup record."
+  (when-let* ((record (ignore-errors (agent-dash-json-read line)))
+              (payload (agent-dash-jget record "payload")))
+    (pcase (agent-dash-jget record "type")
+      ("session_meta" 'metadata)
+      ("event_msg"
+       (when (equal (agent-dash-jget payload "type") "thread_settings_applied") 'setup))
+      ("response_item"
+       (let* ((content (agent-dash-jget payload "content"))
+              (block (car-safe content))
+              (text (agent-dash-jget block "text")))
+         (when (and (equal (agent-dash-jget payload "type") "message")
+                    (equal (agent-dash-jget payload "role") "user")
+                    (null (cdr-safe content))
+                    (equal (agent-dash-jget block "type") "input_text")
+                    (stringp text)
+                    (string-match-p agent-dash-codex--injected (string-trim text)))
+           'setup))))))
+
+(defun agent-dash-codex--rollout-info (file)
+  "Return FILE's last prompt and whether its complete rollout contains only setup."
+  (setq file (agent-dash-codex--rollout-file file))
+  (when (and (stringp file) (file-readable-p file))
+    (let ((setup-only t) metadata complete last)
+      (cl-labels ((scan (line)
+                    (or (agent-dash-codex--prompt-record line)
+                        (progn
+                          (when setup-only
+                            (pcase (agent-dash-codex--bootstrap-record line)
+                              ('metadata (setq metadata t))
+                              ('setup nil)
+                              (_ (setq setup-only nil))))
+                          nil))))
+        (if (string-suffix-p ".zst" file)
+            (with-temp-buffer
+              (when (agent-dash-codex--insert-compressed file)
+                (goto-char (point-max))
+                (setq complete (bolp))
+                (unless complete (beginning-of-line))
+                (while (and (not last) (> (point) (point-min)))
+                  (forward-line -1)
+                  (setq last (scan (buffer-substring-no-properties (point) (line-end-position)))))))
+          (let ((size (file-attribute-size (file-attributes file))))
+            (setq last (agent-dash-file-find-last file #'scan))
+            (when (and (not last) setup-only metadata (> size 0))
+              (with-temp-buffer
+                (insert-file-contents-literally file nil (1- size) size)
+                (setq complete (and (equal (buffer-string) "\n")
+                                    (= (file-attribute-size (file-attributes file)) size))))))))
+      (list :last last :empty (and (not last) complete setup-only metadata)))))
 
 (defun agent-dash-codex--last-prompt (file)
   "Return (TEXT . TIMESTAMP) of the latest user prompt in rollout FILE, or nil."
-  (setq file (agent-dash-codex--rollout-file file))
-  (when (and (stringp file) (file-readable-p file))
-    (if (not (string-suffix-p ".zst" file))
-        (agent-dash-file-find-last file #'agent-dash-codex--prompt-record)
-      (if-let* ((zstd (executable-find "zstd")))
-          (with-temp-buffer
-            (unless (eq 0 (call-process zstd nil t nil "-dc" "--" file))
-              (error "Cannot decompress Codex rollout %s" file))
-            (goto-char (point-max))
-            (let (found)
-              (while (and (not found) (> (point) (point-min)))
-                (let ((end (point)))
-                  (forward-line -1)
-                  (setq found (agent-dash-codex--prompt-record
-                               (buffer-substring-no-properties (point) end)))))
-              found))
-        (push "Codex: zstd is needed to read compressed rollouts"
-              agent-dash-history-warnings)
-        nil))))
+  (plist-get (agent-dash-codex--rollout-info file) :last))
 
 (defun agent-dash-codex--index ()
   "Return the latest versioned native state index, or nil."
@@ -396,13 +454,16 @@ Return (ITEM-ID . WHOLE-TEXT)."
    (lambda (thread)
      (let* ((path (agent-dash-codex--rollout-file
                    (agent-dash-jget thread "rollout_path")))
-            (last (agent-dash-codex--last-prompt path))
+            (history (agent-dash-codex--rollout-info path))
+            (last (plist-get history :last))
+            (first (agent-dash-jget thread "first_user_message"))
             (time (agent-dash-iso-seconds (cdr last)))
             (source (or (agent-dash-jget thread "source") ""))
             (case-fold-search t))
        (list :id (agent-dash-jget thread "id") :root (agent-dash-jget thread "cwd")
              :file path :title (agent-dash-jget thread "title")
-             :first (agent-dash-jget thread "first_user_message") :last (car last)
+             :first first :last (car last)
+             :empty (and (plist-get history :empty) (string-blank-p (or first "")))
              :time (or time (agent-dash-jget thread "updated_at") 0) :exact (and time t)
              :archived (equal (agent-dash-jget thread "archived") 1)
              :subagent (and (stringp source) (string-match-p "subagent" source))
@@ -448,28 +509,91 @@ Return (ITEM-ID . WHOLE-TEXT)."
               (let* ((id (agent-dash-jget thread "id"))
                      (file (agent-dash-codex--rollout-file
                             (agent-dash-jget thread "path")))
-                     (last (agent-dash-codex--last-prompt file))
+                     (history (agent-dash-codex--rollout-info file))
+                     (last (plist-get history :last))
+                     (first (agent-dash-jget thread "preview"))
                      (time (agent-dash-iso-seconds (cdr last)))
                      (case-fold-search t))
                 (list :id id :root (agent-dash-jget thread "cwd") :file file
                       :archived (agent-dash-jget thread "archived")
                       :subagent (and (string-match-p
                                       "subagent" (format "%s" (agent-dash-jget thread "source"))) t)
-                      :first (agent-dash-jget thread "preview")
+                      :first first
+                      :empty (and (plist-get history :empty) (string-blank-p (or first "")))
                       :title (agent-dash-jget thread "name")
                       :last (car last)
                       :time (or time (agent-dash-jget thread "updatedAt")) :exact (and time t)
                       :running (and (agent-dash-holder-find 'codex id) t))))
             (agent-dash-codex--listed-threads root))))
 
+(defun agent-dash-codex--dialogue-file (id thread)
+  "Find the saved rollout for ID using native THREAD metadata or the index."
+  (let ((file (agent-dash-codex--rollout-file (agent-dash-jget thread "path"))))
+    (if (and file (file-readable-p file)) file
+      (when-let* ((index (agent-dash-codex--index)))
+        (agent-dash-codex--rollout-file
+         (agent-dash-jget (car (agent-dash-sqlite-rows
+                                index (concat "SELECT rollout_path FROM threads WHERE id="
+                                              (agent-dash-sqlite-quote id))))
+                          "rollout_path"))))))
+
+(defun agent-dash-codex--rollout-dialogue (file id)
+  "Recover plain dialogue for ID from a complete, uncompacted rollout FILE."
+  (when (and file (file-readable-p file))
+    (with-temp-buffer
+      (when (if (string-suffix-p ".zst" file)
+                (agent-dash-codex--insert-compressed file)
+              (insert-file-contents file))
+        (goto-char (point-min))
+        (let (dialogue metadata user-message unsafe)
+          (while (and (not unsafe) (not (eobp)))
+            (let* ((start (point))
+                   (record (when (search-forward "\n" nil t)
+                             (ignore-errors (agent-dash-json-read
+                                             (buffer-substring-no-properties start (1- (point)))))))
+                   (type (agent-dash-jget record "type"))
+                   (payload (agent-dash-jget record "payload"))
+                   (kind (agent-dash-jget payload "type")))
+              (cond
+               ((equal type "session_meta")
+                (setq metadata (equal (agent-dash-jget payload "id") id)
+                      unsafe (not metadata)))
+               ;; An append-only read would include superseded or removed messages.
+               ((or (not record) (equal type "compacted")
+                    (and (equal type "response_item") (equal kind "compaction"))
+                    (and (equal type "event_msg")
+                         (member kind '("thread_rolled_back" "context_compacted"))))
+                (setq unsafe t))
+               ((and (equal type "response_item") (equal kind "message"))
+                (pcase (agent-dash-jget payload "role")
+                  ("user"
+                   (when-let* ((text (agent-dash-codex--saved-user-text payload "input_text")))
+                     (setq user-message t)
+                     (push (cons 'user text) dialogue)))
+                  ("assistant"
+                   (let ((text (agent-dash-codex--saved-text payload "output_text")))
+                     (unless (string-blank-p text)
+                       (push (cons 'assistant text) dialogue)))))))))
+          (when (and metadata user-message (not unsafe)) (nreverse dialogue)))))))
+
 (defun agent-dash-codex--dialogue (id &optional session)
   "Read ID's dialogue, populating SESSION with images when supplied."
-  (let ((agent-dash-replaying t) turns)
-    (dolist (turn (agent-dash-jget (agent-dash-holder-oneshot
-                                    (agent-dash-codex--command)
-                                    `(("initialize" . ,agent-dash-codex--client)
-                                      ("thread/read" . (:threadId ,id :includeTurns t))))
-                                   "thread" "turns"))
+  (let* ((agent-dash-replaying t)
+         (command (agent-dash-codex--command))
+         read-error
+         (thread (condition-case err
+                     (agent-dash-jget (agent-dash-holder-oneshot
+                                       command `(("initialize" . ,agent-dash-codex--client)
+                                                 ("thread/read" . (:threadId ,id :includeTurns t))))
+                                      "thread")
+                   (error
+                    ;; Old app-servers reject thread/read with this protocol error.
+                    (if (and (not session)
+                             (equal (cdr err) (list (format "%s: Invalid request" (car command)))))
+                        (progn (setq read-error err) nil)
+                      (signal (car err) (cdr err))))))
+         turns)
+    (dolist (turn (agent-dash-jget thread "turns"))
       (dolist (item (agent-dash-jget turn "items"))
         (let ((type (agent-dash-jget item "type")))
           (if session
@@ -479,7 +603,17 @@ Return (ITEM-ID . WHOLE-TEXT)."
               ("userMessage" (push (cons 'user (agent-dash-codex--input-text
                                                 (agent-dash-jget item "content"))) turns))
               ("agentMessage" (push (cons 'assistant (agent-dash-jget item "text")) turns)))))))
-    (if session session (nreverse turns))))
+    (if session session
+      (or (nreverse turns)
+          ;; Older rollouts can contain response messages absent from thread/read.
+          (cond
+           (read-error
+            (or (ignore-errors
+                  (agent-dash-codex--rollout-dialogue (agent-dash-codex--dialogue-file id nil) id))
+                (signal (car read-error) (cdr read-error))))
+           ((equal (agent-dash-jget thread "id") id)
+            (agent-dash-codex--rollout-dialogue
+             (agent-dash-codex--dialogue-file id thread) id)))))))
 
 (cl-defmethod agent-dash-backend-transcript ((_ (eql codex)) id)
   "Read dialogue text for saved session ID."

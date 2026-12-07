@@ -317,7 +317,9 @@ Sessions recorded under OLD are shown and opened from NEW.  Set with
 (defun agent-dash-hub--last-text (row)
   "Return ROW's latest prompt or a placeholder."
   (let ((last (plist-get row :last)))
-    (if (and (stringp last) (not (string-blank-p last))) last "[末句未知]")))
+    (cond ((and (stringp last) (not (string-blank-p last))) last)
+          ((plist-get row :empty) "[无用户消息]")
+          (t "[末句未知]"))))
 
 (defun agent-dash-hub--stale-p (row)
   "Whether ROW is kept from a failed listing."

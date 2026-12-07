@@ -962,22 +962,62 @@ This runs on protocol input, never during display-only redraw."
     (agent-dash-set-data session :sid id)
     (agent-dash-dsh--dialogue id session)))
 
+(defun agent-dash-dsh--outline-prompts (turns)
+  "Return the nonblank prompt previews from DSH outline TURNS."
+  (seq-filter (lambda (prompt) (and (stringp prompt) (not (string-blank-p prompt))))
+              (mapcar (lambda (turn) (agent-dash-jget turn "prompt")) turns)))
+
 (defun agent-dash-dsh--prompts (id)
   "Return the user prompts of session ID from the Host's projection cache.
 The Host keeps each session's turn outline there; session/list omits it.
-Best effort: nil when the file is missing or of another version."
+Best effort: nil when the file is unreadable or of another version."
   (let ((file (expand-file-name
                (concat "storages/session_projcache/sessions/" id ".json")
                (file-name-directory agent-dash-dsh-bridge-file))))
     (when (and (string-match-p "\\`[A-Za-z0-9_-]+\\'" id) (file-readable-p file))
-      (let ((row (agent-dash-jget (agent-dash-json-read
-                                   (with-temp-buffer (insert-file-contents file) (buffer-string)))
-                                  "record" "rows" "turnOutline")))
-        ;; The same version check the Host applies before trusting a row.
-        (when (eql (agent-dash-jget row "ver") 2)
-          (seq-filter (lambda (prompt) (and (stringp prompt) (not (string-blank-p prompt))))
-                      (mapcar (lambda (turn) (agent-dash-jget turn "prompt"))
-                              (agent-dash-jget row "val" "turns"))))))))
+      (condition-case nil
+          (let ((row (agent-dash-jget (agent-dash-json-read
+                                       (with-temp-buffer
+                                         (insert-file-contents file)
+                                         (buffer-string)))
+                                      "record" "rows" "turnOutline")))
+            (when (eql (agent-dash-jget row "ver") 2)
+              (agent-dash-dsh--outline-prompts (agent-dash-jget row "val" "turns"))))
+        (error nil)))))
+
+(defun agent-dash-dsh--session-projections (id)
+  "Read prompt previews and the last user time for ID without resuming it."
+  (condition-case nil
+      (let* ((reply (agent-dash-dsh--call "session/projections"
+                                          (list :request (list :sessionId id))))
+             (values (agent-dash-jget reply "values")))
+        (when (equal (agent-dash-jget reply "kind") "sequenced")
+          (let ((time (agent-dash-jget values "sessionListMetadata" "lastPromptAt")))
+            (list :prompts (agent-dash-dsh--outline-prompts (agent-dash-jget values "turnOutline"))
+                  :time (and (numberp time) time)))))
+    (error nil)))
+
+(defun agent-dash-dsh--session-row (item open)
+  "Build a history row for DSH list ITEM with OPEN live session IDs."
+  (let* ((id (agent-dash-jget item "sessionId"))
+         (values (agent-dash-jget item "projections" "values"))
+         (prompt-time (agent-dash-jget values "sessionListMetadata" "lastPromptAt"))
+         (empty (agent-dash-jget item "blank"))
+         (subagent (equal (agent-dash-jget item "origin") "subagent"))
+         (prompts (unless empty (agent-dash-dsh--prompts id)))
+         ;; A cold listing only uses stored projections.  Ask for a passive
+         ;; read when either projection is missing, for ordinary chats only.
+         (fallback (and (not (or empty subagent))
+                        (not (equal (agent-dash-jget item "formatStatus") "migration-required"))
+                        (or (not prompts) (not (numberp prompt-time)))
+                        (agent-dash-dsh--session-projections id)))
+         (time (or (plist-get fallback :time) (and (numberp prompt-time) prompt-time)))
+         (previews (or (plist-get fallback :prompts) prompts)))
+    (list :id id :root (agent-dash-jget item "cwd") :empty empty
+          :first (car previews) :last (car (last previews)) :subagent subagent
+          :title (agent-dash-jget values "title")
+          :time (/ (or time (agent-dash-jget item "updatedAt") 0) 1000.0) :exact (and time t)
+          :running (or (agent-dash-jget item "running") (and (member id open) t)))))
 
 (cl-defmethod agent-dash-backend-sessions ((_ (eql dsh)) root)
   "DSH `agent-dash-backend-sessions' for ROOT."
@@ -989,19 +1029,7 @@ Best effort: nil when the file is missing or of another version."
            (mapcar (lambda (item)
                      (let ((cwd (agent-dash-jget item "cwd")))
                        (when (or (not want) (equal cwd want))
-                         (let* ((id (agent-dash-jget item "sessionId"))
-                                (prompt (agent-dash-jget item "projections" "values"
-                                                         "sessionListMetadata" "lastPromptAt"))
-                                (updated (agent-dash-jget item "updatedAt"))
-                                (empty (agent-dash-jget item "blank"))
-                                (prompts (unless empty (agent-dash-dsh--prompts id))))
-                           (list :id id :root cwd :empty empty
-                                 :first (car prompts) :last (car (last prompts))
-                                 :subagent (equal (agent-dash-jget item "origin") "subagent")
-                                 :title (agent-dash-jget item "projections" "values" "title")
-                                 :time (/ (or prompt updated 0) 1000.0) :exact (and prompt t)
-                                 :running (or (agent-dash-jget item "running")
-                                              (and (member id open) t)))))))
+                         (agent-dash-dsh--session-row item open))))
                    (agent-dash-jget (agent-dash-dsh--call "session/list"
                                                           (list :_request (make-hash-table)))
                                     "items")))

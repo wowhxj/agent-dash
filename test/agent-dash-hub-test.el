@@ -401,6 +401,7 @@
    (should (equal (agent-dash-hub-test-ids)
                   '("s3-cccccccc" "s1-aaaaaaaa" "s4-dddddddd" "s2-bbbbbbbb")))
    (should (string-match-p "\\[空会话\\]" (buffer-string)))
+   (should (string-match-p "s3-cccc.*\\[无用户消息\\]" (buffer-string)))
    (should (string-match-p "\\[子代理\\]" (buffer-string)))))
 
 (ert-deftest agent-dash-hub-test-filters-and-ordering ()
@@ -891,6 +892,22 @@
      (agent-dash-summary--persist (list (agent-dash-summary-key local)))
      (should (equal (agent-dash-summary-text local) "Local summary"))
      (should (equal (agent-dash-summary-text other) "Another synced summary")))))
+
+(ert-deftest agent-dash-hub-test-empty-dialogue-rechecked-on-evidence ()
+  (agent-dash-hub-test-with-hub
+   (let* ((row (agent-dash-summary--candidate))
+          (stamp (agent-dash-summary--stamp row)))
+     (agent-dash-summary--put row :no-dialogue t :stamp stamp)
+     (should-not (agent-dash-summary-skip-reason row))
+     (should (equal row (agent-dash-summary--candidate)))
+     (let ((agent-dash-summary--job (list :key (agent-dash-summary-key row)
+                                          :row row :stamp stamp :fingerprint nil)))
+       (agent-dash-summary--summarize agent-dash-summary--job ""))
+     (should (equal (agent-dash-summary-skip-reason row) "无对话"))
+     (should-not (agent-dash-summary--candidate))
+     (let ((updated (plist-put (copy-sequence row) :time (1+ (plist-get row :time)))))
+       (agent-dash-summary-register (list updated))
+       (should (equal updated (agent-dash-summary--candidate)))))))
 
 (ert-deftest agent-dash-hub-test-summary-register-preserves-cache ()
   (agent-dash-hub-test-with-hub

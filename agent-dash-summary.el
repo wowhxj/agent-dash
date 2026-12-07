@@ -245,6 +245,15 @@ Keep a local summary for identical sessions.  Return the number restored."
   "Return the content stamp of ROW: its latest activity time."
   (format "%s" (plist-get row :time)))
 
+(defun agent-dash-summary--recheck-dialogue-p (row entry)
+  "Whether ROW warrants another read after an empty dialogue in ENTRY."
+  (let ((marker (plist-get entry :no-dialogue)))
+    (and marker
+         (or (and (plist-get entry :stamp)
+                  (not (equal (plist-get entry :stamp) (agent-dash-summary--stamp row))))
+             ;; Older readers could return no turns even for a known user prompt.
+             (and (eq marker t) (plist-get row :exact) (plist-get row :last))))))
+
 (defun agent-dash-summary-skip-reason (row)
   "Return why ROW is never summarized, or nil."
   (if (plist-get row :archived)
@@ -254,7 +263,8 @@ Keep a local summary for identical sessions.  Return the number restored."
         (cond ((plist-get row :empty) "空会话")
               ;; The parent session's summary already covers a subagent's work.
               ((plist-get row :subagent) "子代理")
-              ((plist-get entry :no-dialogue) "无对话"))))))
+              ((and (plist-get entry :no-dialogue)
+                    (not (agent-dash-summary--recheck-dialogue-p row entry))) "无对话"))))))
 
 (defun agent-dash-summary-status (row)
   "Return the summary status of ROW."
@@ -342,7 +352,7 @@ Keep a local summary for identical sessions.  Return the number restored."
            (failures (if permanent agent-dash-summary-max-attempts
                        (1+ (or (plist-get (agent-dash-summary-entry row) :failures) 0)))))
       (agent-dash-summary--put
-       row :error text :failures failures :stamp (plist-get job :stamp)
+       row :error text :failures failures :stamp (plist-get job :stamp) :no-dialogue nil
        :retry-at (+ (float-time) (min agent-dash-summary-retry-max-delay
                                       (* agent-dash-summary-retry-delay
                                          (expt 2 (min 20 (1- failures)))))))
@@ -446,7 +456,7 @@ Call ON-RESPONSE with the reply."
         (setf (plist-get job :fingerprint) fingerprint)
         (cond
          ((string-blank-p text)
-          (agent-dash-summary--put row :no-dialogue t :error nil :failures 0
+          (agent-dash-summary--put row :no-dialogue 'checked :error nil :failures 0
                                    :stamp (plist-get job :stamp))
           (agent-dash-summary--finish job))
          ((agent-dash-summary--reuse job))
@@ -482,7 +492,8 @@ Call ON-RESPONSE with the reply."
                     (not (funcall agent-dash-summary-live-function row))
                     (numberp (plist-get row :time))
                     (>= (- now (plist-get row :time)) agent-dash-summary-stable-delay)
-                    (or changed (and (> failures 0) (< failures agent-dash-summary-max-attempts)))
+                    (or changed (agent-dash-summary--recheck-dialogue-p row entry)
+                        (and (> failures 0) (< failures agent-dash-summary-max-attempts)))
                     (or changed (>= now (or (plist-get entry :retry-at) 0)))
                     (< failures agent-dash-summary-max-attempts)
                     (or (null best) (> (plist-get row :time) (plist-get best :time))))
