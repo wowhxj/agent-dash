@@ -55,6 +55,23 @@
           (should (= (length (agent-dash-backend-sessions 'pi nil)) 3)))
       (delete-directory base t))))
 
+(ert-deftest agent-dash-history-test-pi-ignores-verysync-archives ()
+  (let* ((base (make-temp-file "dash-history-" t))
+         (agent-dash-pi-sessions-directory base))
+    (unwind-protect
+        (let ((active (agent-dash-history-test--pi-file base "date_shared.jsonl"
+                                                        "shared" "/tmp/project")))
+          (agent-dash-history-test--pi-file base ".verysync/Archive/date_shared.jsonl"
+                                            "shared" "/tmp/project")
+          (agent-dash-history-test--pi-file base "project/.verysync/Archive/old.jsonl"
+                                            "archive-only" "/tmp/project")
+          (should (equal (mapcar (lambda (row) (plist-get row :file))
+                                 (agent-dash-backend-sessions 'pi nil))
+                         (list active)))
+          (should (equal (agent-dash-pi--file "shared") active))
+          (should-not (agent-dash-pi--file "archive-only")))
+      (delete-directory base t))))
+
 (ert-deftest agent-dash-history-test-find-first-stops-at-first-window ()
   "Do not read a large tool-heavy session in full when its first prompt is early."
   (let ((file (make-temp-file "dash-first-window-"))

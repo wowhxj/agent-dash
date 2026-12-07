@@ -710,12 +710,15 @@ Never kill a busy/unsaved session or launch before the old holder has exited."
         (seq-find matches (seq-difference (agent-dash-pi--files) named)))))
 
 (defun agent-dash-pi--files (&optional id)
-  "Return saved Pi JSONL files in every layout, optionally matching ID."
+  "Return saved Pi JSONL files outside VerySync directories, optionally matching ID."
   (let ((base (expand-file-name agent-dash-pi-sessions-directory)))
     (when (file-directory-p base)
       (directory-files-recursively
        base (if id (concat "\\(?:\\`\\|_\\)" (regexp-quote id) "\\.jsonl\\'")
-              "\\.jsonl\\'")))))
+              "\\.jsonl\\'")
+       nil (lambda (directory)
+             (not (equal (file-name-nondirectory (directory-file-name directory))
+                         ".verysync")))))))
 
 (defun agent-dash-pi--dialogue (id &optional session)
   "Read ID's active branch, populating SESSION with images when supplied."
