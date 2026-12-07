@@ -191,5 +191,23 @@
         (agent-dash-backend-start 'dsh (agent-dash-session-create 'dsh "/tmp") "existing")
         (should-not commands)))))
 
+(ert-deftest agent-dash-dsh-windows-bridge-uses-dpapi-and-validates-loopback ()
+  (let ((file (make-temp-file "dash-bridge-"))
+        (launch "http://127.0.0.1:1234/?token=fixture"))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert (concat "{\"version\":1,\"launch\":{\"encoding\":\"dpapi-current-user\","
+                            "\"value\":\"sealed\"}}")))
+          (cl-letf (((symbol-function 'agent-dash-dsh--powershell)
+                     (lambda (_script input)
+                       (should (equal input "sealed"))
+                       launch)))
+            (should (equal (agent-dash-dsh--desktop-launch file)
+                           (list :launch launch :windows t)))
+            (setq launch "http://192.0.2.1:1234/?token=fixture")
+            (should-error (agent-dash-dsh--desktop-launch file))))
+      (delete-file file))))
+
 (provide 'agent-dash-dsh-reconnect-test)
 ;;; agent-dash-dsh-reconnect-test.el ends here

@@ -146,7 +146,7 @@ Sessions recorded under OLD are shown and opened from NEW.  Set with
 (setq agent-dash-summary-live-function #'agent-dash-hub-live-p)
 
 (defun agent-dash-hub--relocate (root)
-  "Return ROOT after `agent-dash-hub-project-relocations'."
+  "Map ROOT using explicit relocations, then try the local home directory."
   (when root
     (let ((root (directory-file-name (expand-file-name root))))
       (or (seq-some (lambda (pair)
@@ -156,6 +156,16 @@ Sessions recorded under OLD are shown and opened from NEW.  Set with
                                (concat (file-name-as-directory (cdr pair))
                                        (substring root (length (file-name-as-directory old))))))))
                     agent-dash-hub-project-relocations)
+          (when-let* ((home (directory-file-name (expand-file-name "~")))
+                      (peer (pcase system-type ('gnu/linux "/Users/") ('darwin "/home/")))
+                      (prefix (concat peer (file-name-nondirectory home) "/"))
+                      (path (file-name-as-directory root))
+                      ((string-prefix-p prefix path))
+                      ((not (file-directory-p root)))
+                      (local (directory-file-name
+                              (concat home "/" (substring path (length prefix)))))
+                      ((file-directory-p local)))
+            local)
           root))))
 
 (defun agent-dash-hub--row (backend session)

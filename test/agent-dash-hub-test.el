@@ -702,6 +702,20 @@
     (should (equal (agent-dash-hub--relocate "/old/project") "/old/project"))
     (should (plist-get (agent-dash-hub--row 'fake '(:id "x" :root "/old/proj")) :missing))))
 
+(ert-deftest agent-dash-hub-test-relocation-maps-peer-home ()
+  (let* ((system-type 'gnu/linux)
+         (home (directory-file-name (expand-file-name "~")))
+         (peer (concat "/Users/" (file-name-nondirectory home)))
+         (root (concat peer "/sandbox/project"))
+         (local (concat home "/sandbox/project"))
+         (agent-dash-hub-project-relocations nil))
+    (cl-letf (((symbol-function 'file-directory-p) (lambda (dir) (equal dir local))))
+      (should (equal (agent-dash-hub--relocate root) local))
+      (should (equal (agent-dash-hub--relocate (concat peer "/missing"))
+                     (concat peer "/missing")))
+      (let ((agent-dash-hub-project-relocations (list (cons peer "/explicit"))))
+        (should (equal (agent-dash-hub--relocate root) "/explicit/sandbox/project"))))))
+
 (ert-deftest agent-dash-hub-test-relocation-uses-project-at-point ()
   (agent-dash-hub-test-with-hub
    (let ((agent-dash-hub-project-relocations nil)

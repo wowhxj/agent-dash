@@ -66,19 +66,74 @@ The cookie lives only in memory.")
   "\\(http://127\\.0\\.0\\.1:[0-9]+/\\)[?]token=[A-Za-z0-9_-]+"
   "A trusted local launch URL; group 1 is the base URL.")
 
-(defun agent-dash-dsh--desktop-launch ()
-  "Return the launch URL from the Desktop bridge file."
-  (let* ((file agent-dash-dsh-bridge-file)
-         (data (with-temp-buffer
+(defun agent-dash-dsh--wslpath (flag path)
+  "Convert PATH with WSL's wslpath FLAG, or return nil off WSL or on failure."
+  (when-let* ((program (executable-find "wslpath")))
+    (with-temp-buffer
+      (when (eql 0 (call-process program nil '(t nil) nil flag path))
+        (string-trim-right (buffer-string) "[\r\n]+")))))
+
+(defun agent-dash-dsh--powershell (script &optional input)
+  "Run Windows PowerShell SCRIPT, optionally sending INPUT on stdin."
+  (let* ((system (agent-dash-dsh--wslpath "-u" "C:\\Windows"))
+         (mounted (and system (expand-file-name
+                               "System32/WindowsPowerShell/v1.0/powershell.exe" system)))
+         (program (or (executable-find "powershell.exe")
+                      (and mounted (file-executable-p mounted) mounted)))
+         (default-directory (if (and system (file-directory-p system))
+                                (file-name-as-directory system) default-directory)))
+    (unless program (user-error "DSH Windows bridge requires Windows PowerShell interop"))
+    (with-temp-buffer
+      (insert (or input ""))
+      (let ((coding-system-for-read 'utf-8-unix)
+            (coding-system-for-write 'utf-8-unix))
+        (unless (eql 0 (call-process-region
+                        (point-min) (point-max) program t '(t nil) nil
+                        "-NoProfile" "-NonInteractive" "-Command"
+                        (concat "$ErrorActionPreference='Stop'; "
+                                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " script)))
+          (user-error "Windows PowerShell could not read the DSH desktop bridge")))
+      (string-trim (string-remove-prefix "\ufeff" (buffer-string))))))
+
+(defun agent-dash-dsh--bridge-path ()
+  "Resolve the configured bridge, or discover Windows Desktop under WSL."
+  (let ((file agent-dash-dsh-bridge-file))
+    (or (and (equal file (expand-file-name "~/.dsh/emacs-dsh-bridge.json"))
+             (not (getenv "DSH_HOME")) (not (file-exists-p file))
+             (executable-find "wslpath")
+             (condition-case nil
+                 (when-let* ((home (agent-dash-dsh--wslpath
+                                    "-u" (agent-dash-dsh--powershell
+                                          "[Environment]::GetFolderPath('UserProfile')")))
+                             (bridge (expand-file-name ".dsh/emacs-dsh-bridge.json" home))
+                             ((file-exists-p bridge)))
+                   bridge)
+               (error nil)))
+        file)))
+
+(defun agent-dash-dsh--desktop-launch (file)
+  "Read the launch URL and desktop platform from bridge FILE."
+  (let* ((data (with-temp-buffer
                  (insert-file-contents file)
                  (agent-dash-json-read (buffer-string))))
-         (launch (agent-dash-jget data "launch" "value")))
-    (unless (and (equal (agent-dash-jget data "version") 1)
-                 (equal (agent-dash-jget data "launch" "encoding") "plain")
-                 (stringp launch)
+         (encoding (agent-dash-jget data "launch" "encoding"))
+         (value (agent-dash-jget data "launch" "value"))
+         (windows (equal encoding "dpapi-current-user"))
+         (launch (when (and (equal (agent-dash-jget data "version") 1) (stringp value))
+                   (cond ((equal encoding "plain") value)
+                         (windows
+                          (agent-dash-dsh--powershell
+                           (concat "Add-Type -AssemblyName System.Security; "
+                                   "$bytes=[Convert]::FromBase64String([Console]::In.ReadToEnd()); "
+                                   "$scope=[Security.Cryptography.DataProtectionScope]"
+                                   "::CurrentUser; "
+                                   "$dp=[Security.Cryptography.ProtectedData]::Unprotect("
+                                   "$bytes,$null,$scope); [Text.Encoding]::UTF8.GetString($dp)")
+                           value))))))
+    (unless (and (stringp launch)
                  (string-match-p (concat "\\`" agent-dash-dsh--launch-regexp "\\'") launch))
       (error "DSH bridge %s is invalid or not from a local Host" file))
-    launch))
+    (list :launch launch :windows windows)))
 
 (defun agent-dash-dsh--managed-launch ()
   "Return the launch URL of the managed Host, starting it if needed."
@@ -129,24 +184,27 @@ The cookie lives only in memory.")
                                                ""))))
                         (kill-buffer))
                   nil t t)
-    (with-timeout (60 (error "DSH Host did not answer %s" url))
+    (with-timeout (60 (error "DSH Host did not answer %s" (car (split-string url "[?]"))))
       (while (not result) (accept-process-output nil 0.02)))
     result))
 
 (defun agent-dash-dsh--login ()
   "Authenticate to the configured Host and return `agent-dash-dsh--host'."
-  (let* ((launch (if (or (eq agent-dash-dsh-connection 'desktop)
-                         (and (eq agent-dash-dsh-connection 'auto)
-                              (file-exists-p agent-dash-dsh-bridge-file)))
-                     (agent-dash-dsh--desktop-launch)
-                   (agent-dash-dsh--managed-launch)))
+  (let* ((file (unless (eq agent-dash-dsh-connection 'managed)
+                 (agent-dash-dsh--bridge-path)))
+         (desktop (when (or (eq agent-dash-dsh-connection 'desktop)
+                            (and file (file-exists-p file)))
+                    (agent-dash-dsh--desktop-launch file)))
+         (launch (or (plist-get desktop :launch) (agent-dash-dsh--managed-launch)))
          (base (progn (string-match agent-dash-dsh--launch-regexp launch)
                       (match-string 1 launch)))
          (reply (agent-dash-dsh--retrieve launch)))
     (unless (and (= (car reply) 303)
                  (string-match "^[Ss]et-[Cc]ookie: \\(dsh-auth-[^;\r\n]+\\)" (nth 1 reply)))
       (error "DSH Host refused login (HTTP %s)" (car reply)))
-    (setq agent-dash-dsh--host (list :base base :cookie (match-string 1 (nth 1 reply))))))
+    (setq agent-dash-dsh--host (list :base base :cookie (match-string 1 (nth 1 reply))
+                                     :windows (plist-get desktop :windows)
+                                     :bridge (and desktop file)))))
 
 (defun agent-dash-dsh--call (method args &optional retried)
   "Call Host RPC METHOD with ARGS plist; return its value or signal an error.
@@ -695,7 +753,13 @@ This runs on protocol input, never during display-only redraw."
 (cl-defmethod agent-dash-backend-start ((_ (eql dsh)) session &optional resume-id)
   "DSH `agent-dash-backend-start' for SESSION and RESUME-ID."
   (let ((sid (or resume-id
-                 (let* ((path (directory-file-name (agent-dash-session-root session)))
+                 (let* ((root (directory-file-name (agent-dash-session-root session)))
+                        (host (and (executable-find "wslpath")
+                                   (or agent-dash-dsh--host (agent-dash-dsh--login))))
+                        (path (if (plist-get host :windows)
+                                  (or (agent-dash-dsh--wslpath "-w" root)
+                                      (user-error "Cannot map %s to a Windows DSH path" root))
+                                root))
                         (workspace (agent-dash-jget
                                     (agent-dash-dsh--call "workspace/create"
                                                           (list :request (list :path path)))
@@ -971,7 +1035,8 @@ This runs on protocol input, never during display-only redraw."
   "Read prompt previews and the last user time from ID's disk checkpoint."
   (let ((file (expand-file-name
                (concat "storages/session_projcache/sessions/" id ".json")
-               (file-name-directory agent-dash-dsh-bridge-file))))
+               (file-name-directory (or (plist-get agent-dash-dsh--host :bridge)
+                                        agent-dash-dsh-bridge-file)))))
     (when (and (string-match-p "\\`[A-Za-z0-9_-]+\\'" id) (file-readable-p file))
       (condition-case nil
           (let* ((data (with-temp-buffer
@@ -1000,6 +1065,13 @@ This runs on protocol input, never during display-only redraw."
                   :time (and (numberp time) time)))))
     (error nil)))
 
+(defun agent-dash-dsh--local-root (root)
+  "Convert a Windows ROOT to a local path when running in WSL."
+  (or (and (stringp root)
+           (string-match-p "\\`\\(?:[a-zA-Z]:[/\\\\]\\|\\\\\\\\\\)" root)
+           (agent-dash-dsh--wslpath "-u" root))
+      root))
+
 (defun agent-dash-dsh--session-row (item open)
   "Build a history row for DSH list ITEM with OPEN live session IDs."
   (let* ((id (agent-dash-jget item "sessionId"))
@@ -1018,7 +1090,7 @@ This runs on protocol input, never during display-only redraw."
                         (agent-dash-dsh--session-projections id)))
          (time (or (plist-get fallback :time) (and (numberp prompt-time) prompt-time)))
          (previews (or (plist-get fallback :prompts) prompts)))
-    (list :id id :root (agent-dash-jget item "cwd") :empty empty
+    (list :id id :root (agent-dash-dsh--local-root (agent-dash-jget item "cwd")) :empty empty
           :first (car previews) :last (car (last previews)) :subagent subagent
           :title (agent-dash-jget values "title")
           :time (/ (or time (agent-dash-jget item "updatedAt") 0) 1000.0) :exact (and time t)
@@ -1033,7 +1105,7 @@ This runs on protocol input, never during display-only redraw."
      (delq nil
            (mapcar (lambda (item)
                      (let ((cwd (agent-dash-jget item "cwd")))
-                       (when (or (not want) (equal cwd want))
+                       (when (or (not want) (equal (agent-dash-dsh--local-root cwd) want))
                          (agent-dash-dsh--session-row item open))))
                    (agent-dash-jget (agent-dash-dsh--call "session/list"
                                                           (list :_request (make-hash-table)))
