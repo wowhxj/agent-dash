@@ -23,7 +23,9 @@ exec 3<>\"$d/in\"
 cat \"$d/outp\" >>\"$d/out.jsonl\" &
 reader=$!
 cat <&3 | {
-  \"$@\" <&0 >\"$d/outp\" 2>>\"$d/err\" &
+  exec 4<&0
+  \"$@\" <&4 4<&- >\"$d/outp\" 2>>\"$d/err\" &
+  exec 4<&-
   echo $! > \"$d/pid\"
   wait $!
   echo $? > \"$d/code\"
@@ -36,7 +38,7 @@ printf '{\"type\":\"agent_dash_exit\",\"code\":%s}\\n' \"$(cat \"$d/code\")\" >>
 The agent reads through `cat' because Claude stops reading a FIFO stdin
 after about 64 KiB, and writes to the FIFO `outp' that another `cat'
 appends to the log, because Hermes ACP refuses a regular file as stdout.
-`<&0' is needed because sh gives background jobs /dev/null as stdin.
+Save the input pipe on fd 4 before sh redirects background stdin to /dev/null.
 Once the agent exits nothing reads the input pipe, so the final newline
 makes the relay `cat' fail on its next write and exit; the exit record
 is written after the log reader has drained the agent's output.")

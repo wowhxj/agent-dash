@@ -222,14 +222,16 @@
                 (agent-dash-quit))))
           (agent-dash-test-wait (lambda () (not (agent-dash-holder-alive-p dir)))))))))
 
-(ert-deftest agent-dash-holder-test-stdout-is-pipe-and-exit-recorded ()
+(ert-deftest agent-dash-holder-test-stdio-round-trip-and-exit-recorded ()
   (agent-dash-test-with-holders
     (let ((s (agent-dash-session-create 'fake "/tmp"))
           (dir (agent-dash-holder-dir 'fake "h1"))
           (records nil))
       (agent-dash-holder-start
-       dir "/tmp" (list "sh" "-c" "[ -p /dev/stdout ] && echo '{\"pipe\":true}'; exit 3"))
+       dir "/tmp" (list "sh" "-c" (concat "[ -p /dev/stdout ] && IFS= read -r line && "
+                                        "printf '%s\\n' \"$line\"; exit 3")))
       (agent-dash-holder-attach s dir (lambda (_s r) (push r records)) t)
+      (agent-dash-holder-write s '(:pipe t))
       (agent-dash-test-wait (lambda () (= 2 (length records))))
       (should (agent-dash-jget (cadr records) "pipe"))
       (should (equal (agent-dash-jget (car records) "type") "agent_dash_exit"))
