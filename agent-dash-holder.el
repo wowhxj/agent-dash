@@ -57,11 +57,17 @@ is written after the log reader has drained the agent's output.")
                   (with-temp-buffer (insert-file-contents file) (buffer-string)))))
         (and (> pid 0) pid)))))
 
+(defun agent-dash-holder--running-pid (dir)
+  "Return the PID of the running agent in DIR, or nil."
+  (when-let* ((pid (agent-dash-holder-pid dir))
+              ;; The exit status outlives the agent and its PID may be reused.
+              ((not (file-exists-p (agent-dash-holder--file dir "code"))))
+              ((eq 0 (signal-process pid 0))))
+    pid))
+
 (defun agent-dash-holder-alive-p (dir)
   "Whether the agent of holder DIR is running."
-  ;; trusts the pid file; a recycled pid would look alive.
-  (when-let* ((pid (agent-dash-holder-pid dir)))
-    (eq 0 (signal-process pid 0))))
+  (and (agent-dash-holder--running-pid dir) t))
 
 (defun agent-dash-holder-start (dir root command)
   "Start COMMAND, a list, detached in ROOT with holder directory DIR."
@@ -160,7 +166,8 @@ Read the whole log when FROM-START, else only records written from now."
 Unlike an ordinary detach, a stop must deliver the backend's exit event so
 observers such as the Hub can retire its live status.  The record reader
 detaches the tail and writer after `agent_dash_exit'."
-  (when-let* ((pid (agent-dash-holder-pid (agent-dash-data session :holder))))
+  (when-let* ((dir (agent-dash-data session :holder))
+              (pid (agent-dash-holder--running-pid dir)))
     (signal-process pid 'TERM)))
 
 (defun agent-dash-holder-log (session object)

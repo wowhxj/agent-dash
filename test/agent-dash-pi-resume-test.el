@@ -74,6 +74,8 @@
            (agent-dash-pi-sessions-directory history)
            (agent-dash-pi-executable (expand-file-name "fake-pi-history" agent-dash-test--bin))
            (file (agent-dash-pi-resume-test--file history "date_saved.jsonl" "saved" history))
+           (holder (agent-dash-holder-dir 'pi "saved"))
+           (pid-file (expand-file-name "pid" holder))
            session)
       (unwind-protect
           (progn
@@ -90,8 +92,13 @@
                                               :content [(:type "text" :text "new answer")]
                                               :timestamp 4))))
               (write-region (concat (json-serialize entry) "\n") nil file t 'silent))
-            ;; Go through the same Hub open path used for real historical sessions.
-            (agent-dash-hub-open-row (list :backend 'pi :id "saved" :root history))
+            ;; An exited holder can retain a PID that now belongs to another process.
+            (make-directory holder t)
+            (with-temp-file pid-file (insert (number-to-string (emacs-pid))))
+            (with-temp-file (expand-file-name "code" holder) (insert "143\n"))
+            (let ((row (append '(:backend pi) (agent-dash-pi--session-info file))))
+              (should-not (agent-dash-hub-live-p row))
+              (agent-dash-hub-open-row row))
             (setq session agent-dash--session)
             (with-current-buffer (agent-dash-session-buffer session)
               (agent-dash--set-input "keep draft")
@@ -113,6 +120,9 @@
                                         (equal (agent-dash-jget record "command") "get_state"))
                                       records)))
                 (should (equal (agent-dash-jget state "data" "sessionFile") file)))))
+        ;; Leave only a real fixture PID for the holder teardown to signal.
+        (when (equal (agent-dash-holder-pid holder) (emacs-pid))
+          (delete-file pid-file))
         (when session
           (with-current-buffer (agent-dash-session-buffer session)
             (agent-dash-backend-detach 'pi session)
