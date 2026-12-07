@@ -863,6 +863,35 @@
      (should (equal (agent-dash-summary-text row) "修复解析器并已推送。"))
      (should (file-exists-p agent-dash-summary-cache-file)))))
 
+(ert-deftest agent-dash-hub-test-summary-reuses-synced-cache ()
+  (agent-dash-hub-test-with-hub
+   (let* ((row (agent-dash-summary--candidate))
+          (key (agent-dash-summary-key row))
+          (text "User: original question\n\nAssistant: answer")
+          (other '(:backend pi :id "other"))
+          (local '(:backend dsh :id "local"))
+          callback)
+     (cl-letf (((symbol-function 'agent-dash-history-request)
+                (lambda (_backend _operation done &rest _) (setq callback done)))
+               ((symbol-function 'agent-dash-summary--ask)
+                (lambda (&rest _) (ert-fail "Synced dialogue was sent to the model again"))))
+       (agent-dash-summary--start row)
+       (with-temp-file agent-dash-summary-cache-file
+         (prin1 (list (list key :summary "Synced summary" :stamp "different activity time"
+                            :fingerprint (secure-hash 'sha256 text))) (current-buffer)))
+       (funcall callback (list :ok t :value text)))
+     (should-not agent-dash-summary--job)
+     (should-not (agent-dash-summary--candidate))
+     (should (equal (agent-dash-summary-text row) "Synced summary"))
+     (agent-dash-summary--put local :summary "Local summary")
+     (with-temp-file agent-dash-summary-cache-file
+       (prin1 (list (cons key (agent-dash-summary-entry row))
+                    (list (agent-dash-summary-key other) :summary "Another synced summary"))
+              (current-buffer)))
+     (agent-dash-summary--persist (list (agent-dash-summary-key local)))
+     (should (equal (agent-dash-summary-text local) "Local summary"))
+     (should (equal (agent-dash-summary-text other) "Another synced summary")))))
+
 (ert-deftest agent-dash-hub-test-summary-register-preserves-cache ()
   (agent-dash-hub-test-with-hub
    (let* ((row (car (agent-dash-hub--all)))

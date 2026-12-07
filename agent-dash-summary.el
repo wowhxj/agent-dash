@@ -99,6 +99,7 @@ The mode sends dialogue to gptel's default model, which may cost money."
 (defvar agent-dash-summary--sessions (make-hash-table :test #'equal)
   "Session key -> session row, as last listed.")
 (defvar agent-dash-summary--loaded nil)
+(defvar agent-dash-summary--cache-version nil)
 (defvar agent-dash-summary--timer nil)
 (defvar agent-dash-summary--job nil "The running request, or nil.")
 (defvar agent-dash-summary--last-request 0)
@@ -115,24 +116,65 @@ The hub installs a function that also sees open chat buffers.")
   "Return the cache key of session ROW."
   (format "%s:%s" (plist-get row :backend) (plist-get row :id)))
 
-(defun agent-dash-summary--load ()
-  "Read the cache file once."
-  (unless agent-dash-summary--loaded
-    (setq agent-dash-summary--loaded t)
-    (when (file-readable-p agent-dash-summary-cache-file)
-      (with-temp-buffer
-        (insert-file-contents agent-dash-summary-cache-file)
-        (dolist (entry (read (current-buffer)))
-          (puthash (car entry) (cdr entry) agent-dash-summary--cache))))))
+(defun agent-dash-summary--file-version (file)
+  "Return FILE's identity and change times, or nil if it is missing."
+  (when-let* ((attrs (file-attributes file)))
+    (list (file-attribute-modification-time attrs)
+          (file-attribute-status-change-time attrs)
+          (file-attribute-inode-number attrs)
+          (file-attribute-size attrs))))
 
-(defun agent-dash-summary--save ()
-  "Write the cache file."
-  (let (entries)
-    (maphash (lambda (key entry) (push (cons key entry) entries)) agent-dash-summary--cache)
-    (make-directory (file-name-directory agent-dash-summary-cache-file) t)
-    (with-temp-file agent-dash-summary-cache-file
-      (let ((print-length nil) (print-level nil))
-        (prin1 entries (current-buffer))))))
+(defun agent-dash-summary--refresh ()
+  "Read a new cache version from disk and return non-nil if it changed."
+  (let* ((file agent-dash-summary-cache-file)
+         (version (agent-dash-summary--file-version file)))
+    (when (and version (> (nth 3 version) 0)
+               (not (and agent-dash-summary--loaded
+                         (equal (cons file version) agent-dash-summary--cache-version))))
+      (let ((cache (make-hash-table :test #'equal)))
+        (with-temp-buffer
+          (insert-file-contents file)
+          (dolist (entry (read (current-buffer)))
+            (puthash (car entry) (cdr entry) cache)))
+        (setq agent-dash-summary--cache cache
+              agent-dash-summary--loaded t
+              agent-dash-summary--cache-version (cons file version))
+        t))))
+
+(defun agent-dash-summary--load ()
+  "Read the initial cache on first use."
+  (unless agent-dash-summary--loaded
+    (agent-dash-summary--refresh)
+    (setq agent-dash-summary--loaded t)))
+
+(defun agent-dash-summary--persist (keys)
+  "Apply local changes for KEYS to the latest cache on disk."
+  (when keys
+    (let* ((file agent-dash-summary-cache-file)
+           (updates (mapcar (lambda (key) (cons key (gethash key agent-dash-summary--cache)))
+                            keys))
+           entries)
+      (agent-dash-summary--refresh)
+      (let ((cache (copy-hash-table agent-dash-summary--cache)))
+        (dolist (update updates)
+          (if (cdr update)
+              (puthash (car update) (cdr update) cache)
+            (remhash (car update) cache)))
+        (maphash (lambda (key entry) (push (cons key entry) entries)) cache)
+        (make-directory (file-name-directory file) t)
+        (let ((temp (make-nearby-temp-file (concat file "."))))
+          (unwind-protect
+              (progn
+                (with-temp-file temp
+                  (let ((print-length nil) (print-level nil))
+                    (prin1 entries (current-buffer))))
+                (rename-file temp file t)
+                (setq temp nil
+                      agent-dash-summary--cache cache
+                      agent-dash-summary--loaded t
+                      agent-dash-summary--cache-version
+                      (cons file (agent-dash-summary--file-version file))))
+            (when temp (delete-file temp))))))))
 
 (defun agent-dash-summary-entry (row)
   "Return the cache entry of session ROW."
@@ -158,9 +200,9 @@ The hub installs a function that also sees open chat buffers.")
 (defun agent-dash-summary-backup-restore (summaries sessions)
   "Merge archived SUMMARIES for successfully imported SESSIONS.
 Keep a local summary for identical sessions.  Return the number restored."
-  (let ((count 0) restored-job)
+  (let (keys restored-job)
     (when (and (hash-table-p summaries) (> (hash-table-count summaries) 0))
-      (agent-dash-summary--load)
+      (agent-dash-summary--refresh)
       (let ((cache (copy-hash-table agent-dash-summary--cache)))
         (dolist (session sessions)
           (let* ((key (format "%s:%s" (agent-dash-jget session "backend")
@@ -179,13 +221,15 @@ Keep a local summary for identical sessions.  Return the number restored."
                                  :generated-at (agent-dash-jget entry "generated_at")) cache)
               (when (equal key (plist-get agent-dash-summary--job :key))
                 (setq restored-job agent-dash-summary--job))
-              (cl-incf count))))
-        (when (> count 0)
-          (let ((agent-dash-summary--cache cache)) (agent-dash-summary--save))
-          (setq agent-dash-summary--cache cache)
+              (push key keys))))
+        (when keys
+          (setq agent-dash-summary--cache
+                (let ((agent-dash-summary--cache cache))
+                  (agent-dash-summary--persist keys)
+                  agent-dash-summary--cache))
           (when restored-job (agent-dash-summary--release restored-job))
           (agent-dash-summary--notify))))
-    count))
+    (length keys)))
 
 (defun agent-dash-summary--put (row &rest pairs)
   "Set PAIRS in the cache entry of ROW."
@@ -233,9 +277,10 @@ Keep a local summary for identical sessions.  Return the number restored."
 
 (defun agent-dash-summary-forget (row)
   "Drop everything known about ROW, after its history was deleted."
-  (remhash (agent-dash-summary-key row) agent-dash-summary--sessions)
-  (remhash (agent-dash-summary-key row) agent-dash-summary--cache)
-  (agent-dash-summary--save))
+  (let ((key (agent-dash-summary-key row)))
+    (remhash key agent-dash-summary--sessions)
+    (remhash key agent-dash-summary--cache)
+    (agent-dash-summary--persist (list key))))
 
 ;;;; One request
 
@@ -259,9 +304,35 @@ Keep a local summary for identical sessions.  Return the number restored."
       (when (fboundp 'gptel-abort) (gptel-abort buffer))
       (kill-buffer buffer))))
 
+(defun agent-dash-summary--finish (job)
+  "Release JOB and persist its updated cache entry."
+  (agent-dash-summary--release job)
+  (agent-dash-summary--persist (list (plist-get job :key)))
+  (agent-dash-summary--notify))
+
+(defun agent-dash-summary--reuse (job)
+  "Release JOB if its dialogue already has a cached summary."
+  (when-let* ((row (plist-get job :row))
+              (entry (agent-dash-summary-entry row))
+              ((plist-get entry :summary)))
+    (let ((fingerprint (plist-get job :fingerprint))
+          (same-stamp (equal (plist-get job :stamp) (plist-get entry :stamp))))
+      (when (if fingerprint
+                (equal fingerprint (plist-get entry :fingerprint))
+              (and same-stamp (not (plist-get entry :error))))
+        (if (and same-stamp (not (plist-get entry :error)))
+            (progn
+              (agent-dash-summary--release job)
+              (agent-dash-summary--notify))
+          ;; Sync tools can give the same dialogue a different activity time.
+          (agent-dash-summary--put row :stamp (plist-get job :stamp) :error nil :failures 0)
+          (agent-dash-summary--finish job))
+        t))))
+
 (defun agent-dash-summary--failed (job error)
   "Record ERROR for JOB and back off; configuration errors pause everything."
-  (when (eq job agent-dash-summary--job)
+  (agent-dash-summary--refresh)
+  (when (and (eq job agent-dash-summary--job) (not (agent-dash-summary--reuse job)))
     (let* ((row (plist-get job :row))
            (text (format "%s" error))
            (case-fold-search t)
@@ -280,9 +351,7 @@ Keep a local summary for identical sessions.  Return the number restored."
                                     "\\|not installed\\|load-path")
                             text)
         (setq agent-dash-summary--paused text)))
-    (agent-dash-summary--release job)
-    (agent-dash-summary--save)
-    (agent-dash-summary--notify)))
+    (agent-dash-summary--finish job)))
 
 (defun agent-dash-summary--max-chars ()
   "Transcript characters that fit one request to the default gptel model."
@@ -313,7 +382,9 @@ Call ON-RESPONSE with the reply."
        prompt :buffer buffer :stream nil :system system :transforms nil
        :callback
        (lambda (response info)
-         (when (eq job agent-dash-summary--job)
+         (agent-dash-summary--refresh)
+         (when (and (eq job agent-dash-summary--job)
+                    (not (agent-dash-summary--reuse job)))
            (if (and (stringp response) (not (string-blank-p response)))
                (progn
                  (when (timerp (plist-get job :timer)) (cancel-timer (plist-get job :timer)))
@@ -352,7 +423,7 @@ Call ON-RESPONSE with the reply."
   "Read ROW's dialogue in an isolated process before requesting a summary."
   (let ((job (list :key (agent-dash-summary-key row) :row row
                    :stamp (agent-dash-summary--stamp row)
-                   :timer nil :buffer nil :model nil :reader nil)))
+                   :fingerprint nil :timer nil :buffer nil :model nil :reader nil)))
     (setq agent-dash-summary--job job)
     (agent-dash-summary--notify)
     (setf (plist-get job :reader)
@@ -370,16 +441,15 @@ Call ON-RESPONSE with the reply."
   "Summarize the asynchronously read TEXT belonging to JOB."
   (let ((row (plist-get job :row)))
     (when (and text (eq job agent-dash-summary--job))
-      (let ((fingerprint (secure-hash 'sha256 text))
-            (entry (agent-dash-summary-entry row)))
+      (agent-dash-summary--refresh)
+      (let ((fingerprint (secure-hash 'sha256 text)))
+        (setf (plist-get job :fingerprint) fingerprint)
         (cond
          ((string-blank-p text)
           (agent-dash-summary--put row :no-dialogue t :error nil :failures 0
                                    :stamp (plist-get job :stamp))
-          (agent-dash-summary--release job) (agent-dash-summary--save) (agent-dash-summary--notify))
-         ((and (equal fingerprint (plist-get entry :fingerprint)) (plist-get entry :summary))
-          (agent-dash-summary--put row :stamp (plist-get job :stamp) :error nil :failures 0)
-          (agent-dash-summary--release job) (agent-dash-summary--save) (agent-dash-summary--notify))
+          (agent-dash-summary--finish job))
+         ((agent-dash-summary--reuse job))
          (t
           (unless (require 'gptel nil t)
             (agent-dash-summary--failed job "gptel is not installed or not on load-path"))
@@ -396,9 +466,7 @@ Call ON-RESPONSE with the reply."
                    :fingerprint fingerprint :stamp (plist-get job :stamp)
                    :generated-at (float-time) :model (plist-get job :model)
                    :error nil :failures 0 :retry-at nil :no-dialogue nil)
-                  (agent-dash-summary--release job)
-                  (agent-dash-summary--save)
-                  (agent-dash-summary--notify))))))))))))
+                  (agent-dash-summary--finish job))))))))))))
 
 ;;;; Scheduler
 
@@ -445,6 +513,9 @@ Call ON-RESPONSE with the reply."
   (when (bound-and-true-p agent-dash-summary-mode)
     (condition-case err
         (progn
+          (let ((changed (agent-dash-summary--refresh)))
+            (when (and (not (agent-dash-summary--reuse agent-dash-summary--job)) changed)
+              (agent-dash-summary--notify)))
           (when (>= (float-time) agent-dash-summary--next-scan)
             (setq agent-dash-summary--next-scan (+ (float-time) agent-dash-summary-scan-interval))
             (agent-dash-summary--scan))
@@ -477,19 +548,19 @@ gptel backend and model.  No agent is started."
           (setq agent-dash-summary--timer (run-at-time 0 nil #'agent-dash-summary--tick))))
     (when (timerp agent-dash-summary--timer) (cancel-timer agent-dash-summary--timer))
     (setq agent-dash-summary--timer nil)
-    (when agent-dash-summary--job (agent-dash-summary--release agent-dash-summary--job))
-    (agent-dash-summary--save))
+    (when agent-dash-summary--job (agent-dash-summary--release agent-dash-summary--job)))
   (agent-dash-summary--notify))
 
 (defun agent-dash-summary-requeue (rows)
   "Queue ROWS again, keeping old summaries; return how many were queued."
   (unless agent-dash-summary-mode (user-error "请先启用 agent-dash-summary-mode"))
+  (agent-dash-summary--refresh)
   (setq agent-dash-summary--paused nil agent-dash-summary--last-request 0)
   (dolist (row rows)
     (agent-dash-summary--put row :fingerprint nil :stamp nil :retry-at nil
                              :failures 0 :error nil :no-dialogue nil)
     (puthash (agent-dash-summary-key row) row agent-dash-summary--sessions))
-  (agent-dash-summary--save)
+  (agent-dash-summary--persist (mapcar #'agent-dash-summary-key rows))
   (agent-dash-summary--notify)
   (length rows))
 

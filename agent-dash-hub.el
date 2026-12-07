@@ -514,6 +514,9 @@ occupy more pixels than `string-width' predicts in graphical Emacs."
 
 (defun agent-dash-hub--render ()
   "Redraw the hub, keeping point on the same row or its imported session."
+  (condition-case err
+      (agent-dash-summary--refresh)
+    (error (setq agent-dash-summary--diagnostic (error-message-string err))))
   (let* ((replacements (make-hash-table :test #'equal))
          (all (agent-dash-hub--all replacements))
          (agent-dash-hub--agy-live-sids
