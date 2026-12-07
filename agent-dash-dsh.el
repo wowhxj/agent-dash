@@ -967,22 +967,25 @@ This runs on protocol input, never during display-only redraw."
   (seq-filter (lambda (prompt) (and (stringp prompt) (not (string-blank-p prompt))))
               (mapcar (lambda (turn) (agent-dash-jget turn "prompt")) turns)))
 
-(defun agent-dash-dsh--prompts (id)
-  "Return the user prompts of session ID from the Host's projection cache.
-The Host keeps each session's turn outline there; session/list omits it.
-Best effort: nil when the file is unreadable or of another version."
+(defun agent-dash-dsh--cached-projections (id)
+  "Read prompt previews and the last user time from ID's disk checkpoint."
   (let ((file (expand-file-name
                (concat "storages/session_projcache/sessions/" id ".json")
                (file-name-directory agent-dash-dsh-bridge-file))))
     (when (and (string-match-p "\\`[A-Za-z0-9_-]+\\'" id) (file-readable-p file))
       (condition-case nil
-          (let ((row (agent-dash-jget (agent-dash-json-read
-                                       (with-temp-buffer
-                                         (insert-file-contents file)
-                                         (buffer-string)))
-                                      "record" "rows" "turnOutline")))
-            (when (eql (agent-dash-jget row "ver") 2)
-              (agent-dash-dsh--outline-prompts (agent-dash-jget row "val" "turns"))))
+          (let* ((data (with-temp-buffer
+                         (insert-file-contents file)
+                         (agent-dash-json-read (buffer-string))))
+                 (rows (agent-dash-jget data "record" "rows"))
+                 (outline (agent-dash-jget rows "turnOutline"))
+                 (metadata (agent-dash-jget rows "sessionListMetadata"))
+                 (time (agent-dash-jget metadata "val" "lastPromptAt")))
+            (list :prompts (when (eql (agent-dash-jget outline "ver") 2)
+                             (agent-dash-dsh--outline-prompts
+                              (agent-dash-jget outline "val" "turns")))
+                  :time (and (eql (agent-dash-jget metadata "ver") 1)
+                             (numberp time) time)))
         (error nil)))))
 
 (defun agent-dash-dsh--session-projections (id)
@@ -1004,12 +1007,14 @@ Best effort: nil when the file is unreadable or of another version."
          (prompt-time (agent-dash-jget values "sessionListMetadata" "lastPromptAt"))
          (empty (agent-dash-jget item "blank"))
          (subagent (equal (agent-dash-jget item "origin") "subagent"))
-         (prompts (unless empty (agent-dash-dsh--prompts id)))
-         ;; A cold listing only uses stored projections.  Ask for a passive
-         ;; read when either projection is missing, for ordinary chats only.
+         (cached (unless empty (agent-dash-dsh--cached-projections id)))
+         (prompts (plist-get cached :prompts))
+         (cached-time (plist-get cached :time))
+         ;; A synced checkpoint on disk can be newer than the Host's list cache.
          (fallback (and (not (or empty subagent))
                         (not (equal (agent-dash-jget item "formatStatus") "migration-required"))
-                        (or (not prompts) (not (numberp prompt-time)))
+                        (or (not prompts) (not (numberp prompt-time))
+                            (and cached-time (> cached-time prompt-time)))
                         (agent-dash-dsh--session-projections id)))
          (time (or (plist-get fallback :time) (and (numberp prompt-time) prompt-time)))
          (previews (or (plist-get fallback :prompts) prompts)))

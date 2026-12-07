@@ -428,8 +428,8 @@ INSERT INTO items VALUES(1); PRAGMA wal_checkpoint(TRUNCATE);")
                  (agent-dash-json-read
                   (concat "{\"items\":[{\"sessionId\":\"empty\",\"cwd\":\"/tmp/p\",\"blank\":true},"
                           "{\"sessionId\":\"chat\",\"cwd\":\"/tmp/p\",\"blank\":false}]}"))))
-              ((symbol-function 'agent-dash-dsh--prompts)
-               (lambda (id) (push id prompts-read) '("first" "last"))))
+              ((symbol-function 'agent-dash-dsh--cached-projections)
+               (lambda (id) (push id prompts-read) '(:prompts ("first" "last")))))
       (let* ((rows (agent-dash-backend-sessions 'dsh nil))
              (empty (seq-find (lambda (row) (equal (plist-get row :id) "empty")) rows)))
         (should (= (length rows) 2))
