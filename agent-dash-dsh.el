@@ -66,20 +66,10 @@ The cookie lives only in memory.")
   "\\(http://127\\.0\\.0\\.1:[0-9]+/\\)[?]token=[A-Za-z0-9_-]+"
   "A trusted local launch URL; group 1 is the base URL.")
 
-(defun agent-dash-dsh--wslpath (flag path)
-  "Convert PATH with WSL's wslpath FLAG, or return nil off WSL or on failure."
-  (when-let* ((program (executable-find "wslpath")))
-    (with-temp-buffer
-      (when (eql 0 (call-process program nil '(t nil) nil flag path))
-        (string-trim-right (buffer-string) "[\r\n]+")))))
-
 (defun agent-dash-dsh--powershell (script &optional input)
   "Run Windows PowerShell SCRIPT, optionally sending INPUT on stdin."
-  (let* ((system (agent-dash-dsh--wslpath "-u" "C:\\Windows"))
-         (mounted (and system (expand-file-name
-                               "System32/WindowsPowerShell/v1.0/powershell.exe" system)))
-         (program (or (executable-find "powershell.exe")
-                      (and mounted (file-executable-p mounted) mounted)))
+  (let* ((system (agent-dash-wslpath "-u" "C:\\Windows"))
+         (program (agent-dash-wsl-powershell))
          (default-directory (if (and system (file-directory-p system))
                                 (file-name-as-directory system) default-directory)))
     (unless program (user-error "DSH Windows bridge requires Windows PowerShell interop"))
@@ -102,7 +92,7 @@ The cookie lives only in memory.")
              (not (getenv "DSH_HOME")) (not (file-exists-p file))
              (executable-find "wslpath")
              (condition-case nil
-                 (when-let* ((home (agent-dash-dsh--wslpath
+                 (when-let* ((home (agent-dash-wslpath
                                     "-u" (agent-dash-dsh--powershell
                                           "[Environment]::GetFolderPath('UserProfile')")))
                              (bridge (expand-file-name ".dsh/emacs-dsh-bridge.json" home))
@@ -757,7 +747,7 @@ This runs on protocol input, never during display-only redraw."
                         (host (and (executable-find "wslpath")
                                    (or agent-dash-dsh--host (agent-dash-dsh--login))))
                         (path (if (plist-get host :windows)
-                                  (or (agent-dash-dsh--wslpath "-w" root)
+                                  (or (agent-dash-wslpath "-w" root)
                                       (user-error "Cannot map %s to a Windows DSH path" root))
                                 root))
                         (workspace (agent-dash-jget
@@ -1065,13 +1055,6 @@ This runs on protocol input, never during display-only redraw."
                   :time (and (numberp time) time)))))
     (error nil)))
 
-(defun agent-dash-dsh--local-root (root)
-  "Convert a Windows ROOT to a local path when running in WSL."
-  (or (and (stringp root)
-           (string-match-p "\\`\\(?:[a-zA-Z]:[/\\\\]\\|\\\\\\\\\\)" root)
-           (agent-dash-dsh--wslpath "-u" root))
-      root))
-
 (defun agent-dash-dsh--session-row (item open)
   "Build a history row for DSH list ITEM with OPEN live session IDs."
   (let* ((id (agent-dash-jget item "sessionId"))
@@ -1090,7 +1073,7 @@ This runs on protocol input, never during display-only redraw."
                         (agent-dash-dsh--session-projections id)))
          (time (or (plist-get fallback :time) (and (numberp prompt-time) prompt-time)))
          (previews (or (plist-get fallback :prompts) prompts)))
-    (list :id id :root (agent-dash-dsh--local-root (agent-dash-jget item "cwd")) :empty empty
+    (list :id id :root (agent-dash-wsl-local-path (agent-dash-jget item "cwd")) :empty empty
           :first (car previews) :last (car (last previews)) :subagent subagent
           :title (agent-dash-jget values "title")
           :time (/ (or time (agent-dash-jget item "updatedAt") 0) 1000.0) :exact (and time t)
@@ -1105,7 +1088,7 @@ This runs on protocol input, never during display-only redraw."
      (delq nil
            (mapcar (lambda (item)
                      (let ((cwd (agent-dash-jget item "cwd")))
-                       (when (or (not want) (equal (agent-dash-dsh--local-root cwd) want))
+                       (when (or (not want) (equal (agent-dash-wsl-local-path cwd) want))
                          (agent-dash-dsh--session-row item open))))
                    (agent-dash-jget (agent-dash-dsh--call "session/list"
                                                           (list :_request (make-hash-table)))

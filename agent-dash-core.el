@@ -232,14 +232,65 @@ except sqlite3.Error as error:
 "
   "Read-only compatibility reader for macOS SQLite WAL open failures.")
 
+(defun agent-dash-wslpath (flag path)
+  "Convert PATH with WSL's wslpath FLAG, or return nil on failure."
+  (when-let* ((program (executable-find "wslpath")))
+    (with-temp-buffer
+      (when (eql 0 (call-process program nil '(t nil) nil flag path))
+        (string-trim-right (buffer-string) "[\r\n]+")))))
+
+(defun agent-dash-wsl-local-path (path)
+  "Convert a Windows PATH for WSL, leaving other paths as-is."
+  (or (and (stringp path)
+           (let* ((prefix "\\\\?\\")
+                  (unc (concat prefix "UNC\\"))
+                  (windows (cond ((string-prefix-p unc path t)
+                                  (concat "\\\\" (substring path (length unc))))
+                                 ((string-prefix-p prefix path) (substring path (length prefix)))
+                                 (t path))))
+             (when (string-match-p "\\`\\(?:[a-zA-Z]:[/\\\\]\\|\\\\\\\\\\)" windows)
+               (agent-dash-wslpath "-u" windows))))
+      path))
+
+(defun agent-dash-wsl-powershell ()
+  "Find Windows PowerShell, including when WSL omits it from PATH."
+  (or (executable-find "powershell.exe")
+      (when-let* ((system (agent-dash-wslpath "-u" "C:\\Windows"))
+                  (file (expand-file-name "System32/WindowsPowerShell/v1.0/powershell.exe" system))
+                  ((file-executable-p file)))
+        file)))
+
+(defun agent-dash--sqlite-native-rows (file query)
+  "Read QUERY from FILE using Emacs's read-only SQLite connection."
+  (condition-case err
+      (let ((db (sqlite-open file t)))
+        (unwind-protect
+            (pcase-let ((`(,columns . ,rows) (sqlite-select db query nil 'full)))
+              (mapcar (lambda (values)
+                        (let ((row (make-hash-table :test #'equal)))
+                          (cl-mapc (lambda (key value) (puthash key value row)) columns values)
+                          row))
+                      rows))
+          (sqlite-close db)))
+    (error (error "Cannot read history index %s (Emacs SQLite): %s"
+                  file (error-message-string err)))))
+
 (defun agent-dash-sqlite-rows (file query)
+  "Read QUERY rows from existing SQLite FILE without opening it for writing."
+  (unless (file-readable-p file) (user-error "History index is not readable: %s" file))
+  (cond ((executable-find "sqlite3") (agent-dash--sqlite-cli-rows file query))
+        ((and (fboundp 'sqlite-available-p) (sqlite-available-p)
+              (let ((max (cdr (func-arity #'sqlite-open))))
+                (or (eq max 'many) (>= max 2))))
+         (agent-dash--sqlite-native-rows file query))
+        (t (user-error "Install sqlite3 or use Emacs with read-only SQLite support"))))
+
+(defun agent-dash--sqlite-cli-rows (file query)
   "Read QUERY rows from existing SQLite FILE without opening it for writing.
 Use separate arguments, never shell interpolation.  On macOS, fall back
 from sqlite3 to Python3's read-only SQLite when WAL sidecar opening fails.
 Report stderr on failure, without mixing it into successful JSON output."
-  (unless (file-readable-p file) (user-error "History index is not readable: %s" file))
-  (let ((sqlite (or (executable-find "sqlite3")
-                    (user-error "SQLite3 is required to read native session history")))
+  (let ((sqlite (executable-find "sqlite3"))
         (reader "sqlite3")
         (stderr (make-temp-file "agent-dash-sqlite-")))
     (unwind-protect

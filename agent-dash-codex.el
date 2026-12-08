@@ -33,11 +33,42 @@
   "Codex implementation of `agent-dash-backend-capabilities'."
   (list :quit 'stop :steer t :images t :models t))
 
+(defvar agent-dash-codex--windows-command-cache nil
+  "Discovered command for the native Windows Codex App Server.")
+
+(defconst agent-dash-codex--windows-discovery
+  (concat "$app=Get-AppxPackage -Name OpenAI.Codex; "
+          "$codex=if ($app) { Join-Path $app.InstallLocation 'app/resources/codex.exe' } "
+          "else { (Get-Command codex.exe -ErrorAction SilentlyContinue).Source }; ")
+  "PowerShell code locating Windows Codex for the current Windows user.")
+
+(defun agent-dash-codex--windows-command ()
+  "Find the Windows Codex App Server under WSL's default Codex settings."
+  (when (and (equal agent-dash-codex-executable "codex")
+             (equal agent-dash-codex-directory "~/.codex/")
+             (not (getenv "CODEX_HOME"))
+             (executable-find "wslpath"))
+    (or agent-dash-codex--windows-command-cache
+        (when-let* ((powershell (agent-dash-wsl-powershell)))
+          (with-temp-buffer
+            (when (eql 0 (process-file
+                          powershell nil '(t nil) nil "-NoProfile" "-NonInteractive" "-Command"
+                          (concat "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+                                  agent-dash-codex--windows-discovery "$codex")))
+              (let ((path (string-trim (string-remove-prefix "\ufeff" (buffer-string)))))
+                (when (string-match-p "\\`[a-zA-Z]:[\\\\/][^\r\n]+\\.exe\\'" path)
+                  (setq agent-dash-codex--windows-command-cache
+                        (list powershell "-NoProfile" "-NonInteractive" "-Command"
+                              (concat agent-dash-codex--windows-discovery
+                                      "if (!$codex) { exit 127 }; "
+                                      "& $codex app-server; exit $LASTEXITCODE")))))))))))
+
 (defun agent-dash-codex--command ()
   "Return the app-server command line."
-  (list (or (executable-find agent-dash-codex-executable)
-            (user-error "Cannot find `%s'" agent-dash-codex-executable))
-        "app-server"))
+  (or (agent-dash-codex--windows-command)
+      (list (or (executable-find agent-dash-codex-executable)
+                (user-error "Cannot find `%s'" agent-dash-codex-executable))
+            "app-server")))
 
 ;;;; Records
 
@@ -261,7 +292,7 @@ Return (ITEM-ID . WHOLE-TEXT)."
         (if resume-id
             (agent-dash-holder-request session "thread/resume" (list :threadId resume-id))
           (agent-dash-holder-request session "thread/start"
-                                     (list :cwd (directory-file-name
+                                     (list :cwd (agent-dash-codex--host-root
                                                  (agent-dash-session-root session)))))))))
 
 (defun agent-dash-codex--report (session &optional images queue-id)
@@ -339,8 +370,17 @@ Return (ITEM-ID . WHOLE-TEXT)."
   "\\`\\(?:<environment_context>\\|<user_instructions>\\|# AGENTS\\.md\\)"
   "Start of context Codex injects as a user message.")
 
+(defun agent-dash-codex--host-root (root)
+  "Return local ROOT in the active Codex App Server's path syntax."
+  (let ((path (directory-file-name root)))
+    (if (agent-dash-codex--windows-command)
+        (or (agent-dash-wslpath "-w" path)
+            (user-error "Cannot map %s to a Windows Codex path" path))
+      path)))
+
 (defun agent-dash-codex--rollout-file (file)
-  "Resolve FILE to its compressed sibling when the original rollout is absent."
+  "Resolve FILE locally, using its compressed sibling if needed."
+  (setq file (agent-dash-wsl-local-path file))
   (if (and (stringp file) (not (file-readable-p file))
            (file-readable-p (concat file ".zst")))
       (concat file ".zst")
@@ -477,7 +517,9 @@ Return (ITEM-ID . WHOLE-TEXT)."
 
 (defun agent-dash-codex--listed-threads (root)
   "List all source kinds and archived states, following every page for ROOT."
-  (let (threads)
+  (let ((windows (agent-dash-codex--windows-command))
+        (want (and root (directory-file-name (expand-file-name root))))
+        threads)
     (dolist (archived '(:false t))
       (let (cursor seen done)
         (while (not done)
@@ -487,7 +529,7 @@ Return (ITEM-ID . WHOLE-TEXT)."
                                               "subAgentReview" "subAgentCompact"
                                               "subAgentThreadSpawn" "subAgentOther" "unknown"]
                                 :archived archived)
-                          (when root (list :cwd (directory-file-name (expand-file-name root))))
+                          (when (and want (not windows)) (list :cwd want))
                           (when cursor (list :cursor cursor))))
                  (reply (agent-dash-holder-oneshot
                          (agent-dash-codex--command)
@@ -499,11 +541,17 @@ Return (ITEM-ID . WHOLE-TEXT)."
                   done (not cursor))
             (when (member cursor seen) (error "Codex repeated a history page cursor"))
             (when cursor (push cursor seen))))))
-    threads))
+    (if (and want windows)
+        (seq-filter (lambda (thread)
+                      (let ((cwd (agent-dash-wsl-local-path (agent-dash-jget thread "cwd"))))
+                        (and cwd (or (equal (directory-file-name cwd) want)
+                                     (file-equal-p cwd want)))))
+                    threads)
+      threads)))
 
 (cl-defmethod agent-dash-backend-sessions ((_ (eql codex)) root)
   "Codex `agent-dash-backend-sessions' for ROOT."
-  (if-let* ((index (agent-dash-codex--index)))
+  (if-let* ((index (unless (agent-dash-codex--windows-command) (agent-dash-codex--index))))
       (agent-dash-codex--indexed-sessions index root)
     (mapcar (lambda (thread)
               (let* ((id (agent-dash-jget thread "id"))
@@ -514,7 +562,8 @@ Return (ITEM-ID . WHOLE-TEXT)."
                      (first (agent-dash-jget thread "preview"))
                      (time (agent-dash-iso-seconds (cdr last)))
                      (case-fold-search t))
-                (list :id id :root (agent-dash-jget thread "cwd") :file file
+                (list :id id :root (agent-dash-wsl-local-path (agent-dash-jget thread "cwd"))
+                      :file file
                       :archived (agent-dash-jget thread "archived")
                       :subagent (and (string-match-p
                                       "subagent" (format "%s" (agent-dash-jget thread "source"))) t)
@@ -530,7 +579,7 @@ Return (ITEM-ID . WHOLE-TEXT)."
   "Find the saved rollout for ID using native THREAD metadata or the index."
   (let ((file (agent-dash-codex--rollout-file (agent-dash-jget thread "path"))))
     (if (and file (file-readable-p file)) file
-      (when-let* ((index (agent-dash-codex--index)))
+      (when-let* ((index (unless (agent-dash-codex--windows-command) (agent-dash-codex--index))))
         (agent-dash-codex--rollout-file
          (agent-dash-jget (car (agent-dash-sqlite-rows
                                 index (concat "SELECT rollout_path FROM threads WHERE id="

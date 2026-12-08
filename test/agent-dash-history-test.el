@@ -271,6 +271,47 @@ INSERT INTO items VALUES(1); PRAGMA wal_checkpoint(TRUNCATE);")
             (should (string-match-p "no such table: missing" (error-message-string failure)))))
       (delete-file file))))
 
+(ert-deftest agent-dash-history-test-sqlite-uses-emacs-without-cli ()
+  (unless (and (sqlite-available-p) (= (cdr (func-arity #'sqlite-open)) 3))
+    (ert-skip "This fixture needs Emacs with read-only SQLite"))
+  (let ((file (make-temp-file "dash-sqlite-native-")))
+    (unwind-protect
+        (progn
+          (agent-dash-history-test--database
+           file "CREATE TABLE items(id); INSERT INTO items VALUES(1);")
+          (cl-letf (((symbol-function 'executable-find) #'ignore))
+            (should (= (agent-dash-jget (car (agent-dash-sqlite-rows file "SELECT * FROM items"))
+                                        "id") 1))
+            (ignore-errors (agent-dash-sqlite-rows file "DELETE FROM items"))
+            (should (= (length (agent-dash-sqlite-rows file "SELECT * FROM items")) 1))
+            (should-error (agent-dash-sqlite-rows file "SELECT * FROM missing"))))
+      (delete-file file))))
+
+(ert-deftest agent-dash-history-test-codex-wsl-reads-native-windows-threads ()
+  (cl-letf (((symbol-function 'agent-dash-codex--windows-command) (lambda () '("windows")))
+            ((symbol-function 'agent-dash-codex--index)
+             (lambda () (ert-fail "Windows history must use App Server")))
+            ((symbol-function 'agent-dash-wslpath)
+             (lambda (flag path)
+               (should (equal flag "-u"))
+               (should (equal path "D:\\repo"))
+               "/mnt/d/repo"))
+            ((symbol-function 'agent-dash-holder-oneshot)
+             (lambda (command requests &rest _)
+               (should (equal command '("windows")))
+               (pcase (car (cadr requests))
+                 ("thread/read" (agent-dash-json-read
+                                 (concat "{\"thread\":{\"id\":\"one\",\"turns\":[{\"items\":["
+                                         "{\"type\":\"agentMessage\",\"text\":\"reply\"}]}]}}")))
+                 ("thread/list"
+                  (unless (eq (plist-get (cdadr requests) :archived) t)
+                    (agent-dash-json-read
+                     (concat "{\"data\":[{\"id\":\"one\",\"cwd\":\"\\\\\\\\?\\\\D:\\\\repo\","
+                             "\"preview\":\"prompt\",\"updatedAt\":42}]}"))))))))
+    (let ((row (car (agent-dash-backend-sessions 'codex "/mnt/d/repo"))))
+      (should (equal (plist-get row :root) "/mnt/d/repo"))
+      (should (equal (agent-dash-backend-transcript 'codex "one") '((assistant . "reply")))))))
+
 (ert-deftest agent-dash-history-test-codex-native-index-includes-metadata-only ()
   (let* ((base (make-temp-file "dash-codex-" t))
          (agent-dash-codex-directory base)
