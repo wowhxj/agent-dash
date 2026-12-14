@@ -1,14 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { createConnection } from 'node:net';
+import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { mkdtemp, mkdir, writeFile, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { registerBridge, readBuiltinCommands, bindControlChannel, bindFastStatus,
+import { registerBridge, readBuiltinCommands, bindControlChannel, bindFastStatus, bindUnsupportedCustomUi,
   BRIDGE_COMMAND, CATALOG_PREFIX, SECRET_PREFIX, RESULT_PREFIX } from '../agent-dash-pi-bridge.mjs';
 
-const commands = ['login', 'logout', 'name', 'session', 'reload', 'trust'].map(name => ({ name }));
+const commands = ['login', 'logout', 'name', 'session', 'reload', 'trust', 'tree'].map(name => ({ name }));
 const encode = (command, args = '', id = 'op') => Buffer.from(JSON.stringify({ id, command, args })).toString('base64');
 function fixture() {
   const output = [], notices = [], inputs = [], saved = [], removed = [];
@@ -44,6 +46,76 @@ function fixture() {
   return { pi, ctx, runtime, output, notices, inputs, saved, removed,
     get definition() { return definition; }, invoke: (command, args) => handle(encode(command, args), ctx) };
 }
+
+test('tree navigation uses the command context and honors cancellation', async () => {
+  const { ctx, output, invoke } = fixture();
+  ctx.navigateTree = async (id, opts) => {
+    assert.equal(id, 'node-a');
+    assert.equal(opts.summarize, false);
+    return { cancelled: false };
+  };
+  await invoke('tree', 'node-a');
+  assert.equal(output.at(-1).success, true);
+  ctx.navigateTree = async () => ({ cancelled: true });
+  await invoke('tree', 'node-a');
+  assert.equal(output.at(-1).success, false);
+});
+
+test('unsupported custom UI fails visibly in RPC and restores on shutdown', async () => {
+  const handlers = new Map();
+  bindUnsupportedCustomUi({ on: (name, handler) => handlers.set(name, handler) });
+  const original = async () => undefined;
+  const ctx = { mode: 'rpc', ui: { custom: original } };
+  handlers.get('session_start')({}, ctx);
+  await assert.rejects(ctx.ui.custom(), /requires a Pi custom terminal UI/);
+  handlers.get('session_shutdown')({}, ctx);
+  assert.equal(ctx.ui.custom, original);
+  handlers.get('session_start')({}, { ...ctx, mode: 'tui' });
+  assert.equal(ctx.ui.custom, original);
+});
+
+test('attach selects a background PTY and keeps its input and screen off RPC', { timeout: 3000 }, async t => {
+  const { pi, ctx, output } = fixture();
+  const events = new EventEmitter();
+  const listener = name => callback => {
+    events.on(name, callback);
+    return () => events.off(name, callback);
+  };
+  const pty = {
+    getViewportLines: () => ['Running terminal'],
+    addVisualChangeListener: listener('visual'),
+    addExitListener: listener('exit'),
+    write: input => events.emit('input', input),
+  };
+  const manager = { list: () => [{ id: 'fixture', session: pty }] };
+  const handle = registerBridge(pi, commands, record => output.push(record), async () => manager);
+  const originalSelect = ctx.ui.select;
+  ctx.ui.select = (title, choices) => {
+    assert.deepEqual(choices, ['fixture']);
+    return originalSelect(title, choices);
+  };
+  ctx.isIdle = () => false;
+  await handle(encode('attach'), ctx);
+  const { terminal } = output.at(-1);
+  assert.equal(terminal.sessionId, 'fixture');
+  const socket = createConnection(terminal.path);
+  t.after(() => socket.destroy());
+  const input = createInterface({ input: socket });
+  const [first] = await once(input, 'line');
+  assert.deepEqual(JSON.parse(first), { lines: ['Running terminal'], exited: false });
+  const written = once(events, 'input');
+  socket.write(JSON.stringify('\r') + '\n');
+  assert.deepEqual(await written, ['\r']);
+  await handle(encode('attach', 'fixture'), ctx);
+  assert.match(output.at(-1).message, /already attached/);
+  assert(!JSON.stringify(output).includes('Running terminal'));
+  const closed = once(socket, 'close');
+  socket.end();
+  await closed;
+  assert.equal(events.listenerCount('visual'), 0);
+  assert.equal(events.listenerCount('exit'), 0);
+  assert.equal(manager.list()[0].session, pty);
+});
 
 test('fast status follows structured tiers and resets on model/session changes', () => {
   const handlers = new Map(), statuses = [];

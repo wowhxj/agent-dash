@@ -1,7 +1,10 @@
 // Pi-only extension: native commands never enter the model conversation.
 // Authentication uses the running Pi runtime, including extension providers.
-import { realpath, access } from 'node:fs/promises';
+import { realpath, access, mkdtemp, rm } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
+import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -123,8 +126,99 @@ async function authenticate(pi, ctx, command, args) {
   return `/${command} completed for ${provider.id}`;
 }
 
-export function registerBridge(pi, commands, write) {
-  const names = new Set(commands.map(c => c.name));
+async function interactiveShellManager(pi) {
+  const source = pi.getCommands?.().find(command => command.name === 'attach')?.sourceInfo;
+  if (!source?.path) throw new Error('Load pi-interactive-shell in this Pi process to use /attach');
+  const directory = dirname(source.path);
+  let packageName;
+  try { packageName = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')).name; }
+  catch { /* Another extension may register /attach. */ }
+  if (packageName !== 'pi-interactive-shell') {
+    throw new Error('The loaded /attach command does not belong to pi-interactive-shell');
+  }
+  try {
+    // Use the installed extension's singleton in this RPC process. Keep the
+    // package's private module layout and PTY compatibility checks here.
+    const cli = await realpath(process.argv[1]);
+    const require = createRequire(cli);
+    const jiti = require('jiti').createJiti(cli, {
+      alias: { '@earendil-works/pi-coding-agent': join(dirname(cli), 'index.js') },
+    });
+    const { sessionManager } = await jiti.import(join(directory, 'session-manager.ts'));
+    if (typeof sessionManager?.list === 'function') return sessionManager;
+  } catch { /* Unsupported package or Pi installation. */ }
+  throw new Error('This Pi or pi-interactive-shell version cannot attach from agent-dash');
+}
+
+// Use a private socket so typed keys and terminal output stay out of Pi's
+// session history and the holder's replayable RPC output.
+export async function openShellView(pty, onClose) {
+  const directory = await mkdtemp('/tmp/agent-dash-pi-');
+  const path = join(directory, 'tty');
+  let peer, expiry, repaint, removeVisual, removeExit;
+  let closed = false;
+  const server = createServer(socket => {
+    if (peer || closed) { socket.destroy(); return; }
+    peer = socket;
+    clearTimeout(expiry);
+    const render = () => {
+      repaint = undefined;
+      if (socket.destroyed || socket.writableLength > 65536) return;
+      socket.write(JSON.stringify({ lines: pty.getViewportLines(), exited: Boolean(pty.exited) }) + '\n');
+    };
+    removeVisual = pty.addVisualChangeListener(() => {
+      repaint ??= setTimeout(render, 33);
+    });
+    removeExit = pty.addExitListener(() => {
+      clearTimeout(repaint);
+      render();
+      socket.end();
+    });
+    socket.on('drain', () => { if (!repaint) render(); });
+    socket.on('error', close);
+    socket.on('close', close);
+    createInterface({ input: socket }).on('line', line => {
+      if (pty.exited || line.length > 65536) return;
+      let input;
+      try { input = JSON.parse(line); } catch { return; }
+      if (typeof input === 'string') {
+        try { pty.write(input); } catch { socket.destroy(); }
+      }
+    });
+    render();
+    if (pty.exited) socket.end();
+  });
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(expiry);
+    clearTimeout(repaint);
+    removeVisual?.();
+    removeExit?.();
+    peer?.destroy();
+    server.close();
+    void rm(directory, { recursive: true, force: true }).catch(() => {});
+    onClose();
+  }
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(path, resolve);
+    });
+    expiry = setTimeout(close, 10000);
+    return { path, close };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
+export function registerBridge(pi, commands, write, getShellManager = interactiveShellManager) {
+  const names = new Set([...commands.map(c => c.name), 'attach']);
+  const shellViews = new Map();
+  pi.on?.('session_shutdown', () => {
+    for (const view of shellViews.values()) view?.close();
+  });
   const definition = {
     description: CATALOG_PREFIX + JSON.stringify(commands),
     async handler(encoded, ctx) {
@@ -143,11 +237,30 @@ export function registerBridge(pi, commands, write) {
       const emit = record => write ? write(record)
         : ctx.ui.notify(RESULT_PREFIX + JSON.stringify(record), 'info');
       emit({ type: 'agent_dash_native_started', id, command });
-      let message;
+      let message, terminal;
       try {
         if (ctx.mode !== 'rpc') throw new Error('This bridge is only for RPC clients');
-        if (!ctx.isIdle()) throw new Error('Wait for Pi to become idle');
+        if (command !== 'attach' && !ctx.isIdle()) throw new Error('Wait for Pi to become idle');
         switch (command) {
+          case 'attach': {
+            const manager = await getShellManager(pi);
+            const ids = manager.list().map(session => session.id);
+            if (!ids.length) throw new Error('No background shell sessions in this Pi process');
+            const target = args || await ctx.ui.select('Background shell session', ids);
+            if (!target) throw new Error('Attach cancelled');
+            const pty = manager.list().find(session => session.id === target)?.session;
+            if (!pty) throw new Error(`Background shell session not found: ${target}`);
+            if (!['getViewportLines', 'addVisualChangeListener', 'addExitListener', 'write']
+              .every(method => typeof pty[method] === 'function')) {
+              throw new Error('This pi-interactive-shell version does not expose its terminal view');
+            }
+            if (shellViews.has(pty)) throw new Error(`Shell ${target} is already attached`);
+            shellViews.set(pty, undefined);
+            const view = await openShellView(pty, () => shellViews.delete(pty));
+            shellViews.set(pty, view);
+            terminal = { path: view.path, sessionId: target };
+            break;
+          }
           case 'login':
           case 'logout':
             if (args && !/^[a-zA-Z0-9_.-]+$/.test(args)) {
@@ -155,6 +268,16 @@ export function registerBridge(pi, commands, write) {
             }
             message = await authenticate(pi, ctx, command, args);
             break;
+          case 'tree': {
+            if (typeof ctx.navigateTree !== 'function') {
+              throw new Error('Pi tree navigation is unavailable in this context');
+            }
+            if (!args) throw new Error('Select a session tree entry');
+            const result = await ctx.navigateTree(args, { summarize: false });
+            if (result.cancelled) throw new Error('Tree navigation cancelled');
+            message = 'Session branch changed';
+            break;
+          }
           case 'reload':
             throw new Error('Use agent-dash /reload to confirm restarting and resuming the saved session');
           case 'name':
@@ -170,7 +293,7 @@ export function registerBridge(pi, commands, write) {
           default:
             throw new Error('This native command needs the Pi terminal UI; it was not sent to a model');
         }
-        emit({ type: 'agent_dash_native_result', id, command, success: true, message });
+        emit({ type: 'agent_dash_native_result', id, command, success: true, message, terminal });
       } catch (error) {
         emit({ type: 'agent_dash_native_result', id, command, success: false,
           message: command === 'login' || command === 'logout'
@@ -187,7 +310,25 @@ export default async function extension(pi) {
   // Main's normal CLI bootstrap still owns resources, providers and trust.
   const handle = registerBridge(pi, await readBuiltinCommands(process.argv[1]));
   const refreshFast = bindFastStatus(pi, await readPiAgentDir(process.argv[1]));
+  bindUnsupportedCustomUi(pi);
   bindControlChannel(pi, handle, process.stdin, refreshFast);
+}
+
+// RPC's default custom() silently returns undefined. Reject so extensions do
+// not continue as if their TUI interaction had completed successfully.
+export function bindUnsupportedCustomUi(pi) {
+  let restore;
+  pi.on('session_start', (_event, ctx) => {
+    restore?.();
+    if (ctx.mode !== 'rpc' || typeof ctx.ui.custom !== 'function') return;
+    const ui = ctx.ui, original = ui.custom;
+    const unsupported = async () => {
+      throw new Error('This command requires a Pi custom terminal UI, which agent-dash cannot display');
+    };
+    ui.custom = unsupported;
+    restore = () => { if (ui.custom === unsupported) ui.custom = original; restore = undefined; };
+  });
+  pi.on('session_shutdown', () => restore?.());
 }
 
 // Keep the requested mode separate from the tier actually observed on the wire.

@@ -32,13 +32,120 @@
            (entries (agent-dash-json-read
                      (json-serialize
                       (vector (list :name "agent-dash-native" :description description)
-                              '(:name "skill:inspect" :description "Skill")))))
+                              '(:name "skill:inspect" :description "Skill")
+                              '(:name "attach" :description "Pi TUI overlay")))))
            (catalog (agent-dash-pi-command-catalog session entries)))
+      (should (equal (cdr (assoc "attach" catalog)) "Open a Pi background shell in Emacs"))
+      (should (= 1 (cl-count "attach" catalog :key #'car :test #'equal)))
       (should (assoc "login" catalog))
       (should (assoc "skill:inspect" catalog))
       (should (string-search "terminal UI" (cdr (assoc "new-builtin" catalog))))
       (should-not (assoc "agent-dash-native" catalog))
       (should (agent-dash-data session :pi-bridge)))))
+
+(ert-deftest agent-dash-pi-commands-test-attach-routes-around-model-during-a-run ()
+  (agent-dash-pi-commands-test-with-chat
+   (agent-dash-set-data session :pi-native-commands '(("attach" . "Open background shell")))
+   (setf (agent-dash-session-state session) 'running)
+   (let (sent terminal)
+     (cl-letf (((symbol-function 'agent-dash-holder-write)
+                (lambda (_session message) (setq sent message)))
+               ((symbol-function 'agent-dash-pi--request)
+                (lambda (&rest _) (ert-fail "Attach sent ordinary RPC")))
+               ((symbol-function 'agent-dash-pi--open-shell)
+                (lambda (info) (setq terminal info))))
+       (agent-dash--set-input "/attach fixture")
+       (agent-dash-send)
+       (should (equal (plist-get sent :type) "extension_ui_response"))
+       (let* ((payload (agent-dash-json-read (base64-decode-string (plist-get sent :value))))
+              (id (agent-dash-jget payload "id")))
+         (should (equal (agent-dash-jget payload "command") "attach"))
+         (should (equal (agent-dash-jget payload "args") "fixture"))
+         (agent-dash-pi-native-record
+          session (agent-dash-json-read
+                   (json-serialize (list :type "agent_dash_native_result" :id id :command "attach"
+                                         :success t
+                                         :terminal '(:sessionId "fixture" :path "/tmp/socket")))))
+         (should (equal (agent-dash-jget terminal "sessionId") "fixture"))
+         (should-not (agent-dash-data session :pi-native-pending)))))))
+
+(ert-deftest agent-dash-pi-commands-test-jsonl-export-keeps-only-active-branch ()
+  (agent-dash-pi-commands-test-with-chat
+   (let* ((dir (make-temp-file "agent-dash-export-" t))
+          (source (expand-file-name "source.jsonl" dir))
+          (target (expand-file-name "export.jsonl" dir))
+          (header "{\"type\":\"session\",\"id\":\"sid\"}")
+          (a "{\"id\":\"a\",\"parentId\":null,\"content\":false}")
+          (b "{\"id\":\"b\",\"parentId\":\"a\"}")
+          (c "{\"id\":\"c\",\"parentId\":\"a\"}"))
+     (unwind-protect
+         (progn
+           (with-temp-file source (insert (mapconcat #'identity (list header a b c) "\n") "\n"))
+           (cl-letf (((symbol-function 'agent-dash-pi--native-query)
+                      (lambda (_session request)
+                        (agent-dash-json-read
+                         (if (equal (plist-get request :type) "get_state")
+                             (json-serialize (list :sessionFile source))
+                           "{\"leafId\":\"c\"}")))))
+             (agent-dash-pi-native-execute session "export" target)
+             (with-temp-buffer
+               (insert-file-contents target)
+               (should (equal (buffer-string) (concat header "\n" a "\n" c "\n"))))
+             (should-error (agent-dash-pi-native-execute session "export" target))))
+       (delete-directory dir t)))))
+
+(ert-deftest agent-dash-pi-commands-test-tree-routes-through-registered-bridge ()
+  (agent-dash-pi-commands-test-with-chat
+   (let (sent)
+     (cl-letf (((symbol-function 'agent-dash-pi--native-query)
+                (lambda (&rest _)
+                  (agent-dash-json-read
+                   (concat "{\"tree\":[{\"entry\":{\"id\":\"a\",\"type\":\"message\","
+                           "\"message\":{\"role\":\"user\",\"content\":\"hello\"}},"
+                           "\"children\":[{\"entry\":{\"id\":\"b\",\"type\":\"message\"},"
+                           "\"children\":[]}]}]}"))))
+               ((symbol-function 'agent-dash-pi--request)
+                (lambda (_session request _callback) (setq sent request))))
+       (agent-dash-pi-native-execute session "tree" "b")
+       (should (equal (plist-get sent :type) "prompt"))
+       (let* ((message (plist-get sent :message))
+              (payload (agent-dash-json-read
+                        (base64-decode-string (substring message (length "/agent-dash-native "))))))
+         (should (equal (agent-dash-jget payload "command") "tree"))
+         (should (equal (agent-dash-jget payload "args") "b")))))))
+
+(ert-deftest agent-dash-pi-commands-test-clone-reconciles-holder-and-history ()
+  (agent-dash-pi-commands-test-with-chat
+   (let (requests recorded loaded)
+     (cl-letf (((symbol-function 'agent-dash-pi--request)
+                (lambda (_session request callback)
+                  (push (plist-get request :type) requests)
+                  (funcall callback t
+                           (agent-dash-json-read
+                            (if (equal (plist-get request :type) "get_state")
+                                "{\"sessionId\":\"new-id\"}" "{\"cancelled\":false}")) nil)))
+               ((symbol-function 'agent-dash-holder-set-sid)
+                (lambda (_session sid) (setq recorded sid)))
+               ((symbol-function 'agent-dash-pi--on-state) #'ignore)
+               ((symbol-function 'agent-dash-pi--load-history)
+                (lambda (&rest _) (setq loaded t))))
+       (agent-dash-pi-native-execute session "clone" "")
+       (should (equal (nreverse requests) '("clone" "get_state")))
+       (should (equal recorded "new-id"))
+       (should loaded)
+       (should-not (agent-dash-data session :pi-switch-pending))))))
+
+(ert-deftest agent-dash-pi-commands-test-cancelled-clone-keeps-old-session ()
+  (agent-dash-pi-commands-test-with-chat
+   (agent-dash-set-data session :sid "old-id")
+   (cl-letf (((symbol-function 'agent-dash-pi--request)
+              (lambda (_session _request callback)
+                (funcall callback t (agent-dash-json-read "{\"cancelled\":true}") nil)))
+             ((symbol-function 'agent-dash-holder-set-sid)
+              (lambda (&rest _) (ert-fail "Cancelled clone changed holder"))))
+     (agent-dash-pi-native-execute session "clone" "")
+     (should (equal (agent-dash-data session :sid) "old-id"))
+     (should-not (agent-dash-data session :pi-switch-pending)))))
 
 (ert-deftest agent-dash-pi-commands-test-login-is-not-a-prompt-or-history-entry ()
   (agent-dash-pi-commands-test-with-chat
@@ -78,7 +185,7 @@
               (lambda (&rest _) (ert-fail "Unwanted write")))
              ((symbol-function 'agent-dash-pi--request)
               (lambda (&rest _) (ert-fail "Unwanted model/RPC request"))))
-     (dolist (text '("/login cliproxyapi FAKE-KEY" "/trust" "/share" "/clone" "/unlisted-command"))
+     (dolist (text '("/login cliproxyapi FAKE-KEY" "/trust" "/share" "/unlisted-command"))
        (agent-dash--set-input text)
        (should-error (agent-dash-send) :type 'user-error)
        (should (equal (agent-dash--input) text))

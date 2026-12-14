@@ -21,6 +21,20 @@
                             (or (plist-get i :text) (plist-get i :status))))
           (agent-dash-session-items session)))
 
+(ert-deftest agent-dash-pi-test-editor-text-keeps-existing-draft ()
+  (let* ((session (agent-dash-session-create 'pi temporary-file-directory))
+         (buffer (agent-dash--setup-buffer session)))
+    (unwind-protect
+        (with-current-buffer buffer
+          (agent-dash-test-feed session
+                                "{\"type\":\"extension_ui_request\",\"method\":\"set_editor_text\",\"text\":\"suggestion\"}")
+          (should (equal (agent-dash--input) "suggestion"))
+          (agent-dash--set-input "my draft")
+          (agent-dash-test-feed session
+                                "{\"type\":\"extension_ui_request\",\"method\":\"set_editor_text\",\"text\":\"replacement\"}")
+          (should (equal (agent-dash--input) "my draft")))
+      (let ((agent-dash--quitting t)) (kill-buffer buffer)))))
+
 (ert-deftest agent-dash-pi-test-streaming-then-final-is-one-item ()
   (let ((s (agent-dash-session-create 'pi "/tmp")))
     (agent-dash-test-feed

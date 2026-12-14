@@ -49,15 +49,21 @@
 
 可用 `M-x agent-dash-select-model` 切换模型，需后端支持。Antigravity 聊天可用 `/model` 和 `/thinking` 选择模型和思考级别。`@` 引用会将历史用户/助手对话插入待发送消息。`/` 补全列出当前后端可用命令；Pi 还支持登录、登出、重载等原生命令，这些操作不会发送给模型。
 
+安装 `pi-interactive-shell` 后，在 Pi 聊天里输入 `/attach <session-id>`，即可在 Emacs 里打开仍在运行的后台终端。直接输入 `/attach` 可以从当前 Pi 进程的后台会话中选择。让 Pi 用 `mode: "dispatch", background: true` 启动需要手动操作的命令。在终端缓冲区里，`RET` 发送回车，`C-c C-o` 打开光标处的链接，`C-c C-q` 断开视图，后台命令继续运行。
+
+Pi 的 `/tree` 可选择历史节点切换分支，`/fork` 可选择用户消息创建分叉，`/clone` 复制当前分支；后两者切换到新会话。`/changelog` 打开 Pi 更新日志，`/export` 支持 HTML 和当前分支的 JSONL。`/settings`、`/scoped-models`、`/import` 等原生操作尚未适配。
+
+扩展的选择、确认和输入对话框可在聊天中响应；依赖 Pi 自定义终端界面的命令（例如 `/usage`、`/btw` 和交互式 `/spawn`）目前不能在 RPC 模式下显示，会明确报错。
+
 任务运行中，普通发送进入本地 follow-up 队列。消息交付前可查看、排序、编辑或删除；交付后不能撤回。DSH 运行中，按 `C-c C-s` 直接提交引导消息，也可以在队列中对选中项按 `s`。暂停队列时，引导消息会暂存；需要手动投递时，在任务运行期间选中它并按 `x`。**队列不会在 Emacs 重启后保留。**
 
 图片支持 PNG、JPEG、GIF 和 WebP。选择文件不依赖剪贴板工具；粘贴图片需要 macOS 的 `pngpaste`，或 Linux 的 `wl-paste` / `xclip`。后端不支持图片时会明确拒绝，不会静默丢弃附件。
 
 ## 会话 Hub
 
-Hub 合并 DSH Desktop 和 agent-dash 托管的 Web 的共享历史。按 `g` 刷新时，通过 `lsof` 检查两个 Host 打开的可写 `session.lock`。`dsh:D` 表示 Desktop 持有写锁，`dsh:W` 表示 Web 持有写锁，`dsh` 表示两端均未检测到写锁，`dsh:?` 表示无法确认。详情分别列出写锁归属、恢复目标和上次连接的 Host。浏览 Hub 不会启动已停止的 Web Host。
-
 【摘要】列优先显示 AI 摘要，没有摘要时显示首条用户消息；末条用户消息单独显示。会话有新活动后，按 `g` 刷新。按 `a y` 筛选 Antigravity。Hub 会在后台回放 `agy` 历史以读取用户首句和末句，原项目目录已缺失的会话也可读取。
+
+Hub 合并 DSH Desktop 和 agent-dash 托管的 Web 的共享历史。按 `g` 刷新时，通过 `lsof` 检查两个 Host 打开的可写 `session.lock`。`dsh:D` 表示 Desktop 持有写锁，`dsh:W` 表示 Web 持有写锁，`dsh` 表示两端均未检测到写锁，`dsh:?` 表示无法确认。详情分别列出写锁归属、恢复目标和上次连接的 Host。浏览 Hub 不会启动已停止的 Web Host。
 
 | 按键 | 操作 |
 |---|---|

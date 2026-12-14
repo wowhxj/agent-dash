@@ -31,6 +31,10 @@
   :type 'directory)
 
 (declare-function agent-dash-queue-managed-p "agent-dash-queue")
+(declare-function agent-dash--input "agent-dash-ui")
+(declare-function agent-dash--set-input "agent-dash-ui")
+(declare-function agent-dash--decorate-input "agent-dash-ui")
+(declare-function agent-dash-refresh-chat "agent-dash-ui")
 
 (add-to-list 'agent-dash-backends 'pi t)
 
@@ -236,7 +240,24 @@
                               :status (ansi-color-filter-apply
                                        (or (agent-dash-jget record "statusText") "")))))
       ("setTitle" (agent-dash-emit session (list :type 'meta :title title)))
-      ;; widgets and set_editor_text are not shown.
+      ("set_editor_text"
+       (let ((text (agent-dash-jget record "text"))
+             (buffer (agent-dash-session-buffer session)))
+         (when (and (stringp text) (buffer-live-p buffer))
+           (with-current-buffer buffer
+             (if (string-empty-p (string-trim (agent-dash--input)))
+                 (progn (agent-dash--set-input text) (agent-dash--decorate-input))
+               (agent-dash-emit session
+                                '(:type notice :level warning
+                                        :text "Pi requested editor text; draft kept")))))))
+      ("setWidget"
+       (let ((key (agent-dash-jget record "widgetKey"))
+             (lines (agent-dash-jget record "widgetLines")))
+         (when (and (stringp key) (listp lines) (seq-every-p #'stringp lines))
+           (agent-dash-emit session
+                            (list :type 'notice :id (cons 'pi-widget key)
+                                  :text (if lines (string-join lines "\n")
+                                          (format "%s: cleared" key)))))))
       (_ nil))))
 
 (defun agent-dash-pi--record (session record)
@@ -493,7 +514,8 @@ Never kill a busy/unsaved session or launch before the old holder has exited."
 (cl-defmethod agent-dash-backend-start ((_ (eql pi)) session &optional resume-id)
   "Pi `agent-dash-backend-start' for SESSION and RESUME-ID."
   (let* ((sid (or resume-id (agent-dash-uuid)))
-         (dir (agent-dash-holder-dir 'pi sid)))
+         (dir (or (and resume-id (agent-dash-holder-find 'pi sid))
+                  (agent-dash-holder-dir 'pi sid))))
     (agent-dash-set-data session :sid sid)
     (unless (agent-dash-holder-alive-p dir)
       (agent-dash-holder-start
@@ -506,6 +528,8 @@ Never kill a busy/unsaved session or launch before the old holder has exited."
 
 (cl-defmethod agent-dash-backend-send ((_ (eql pi)) session text images mode)
   "Pi `agent-dash-backend-send' for SESSION, TEXT, IMAGES and MODE."
+  (when (agent-dash-data session :pi-switch-pending)
+    (user-error "Wait for the Pi session change to finish"))
   (when (agent-dash-data session :pi-native-pending)
     (user-error "Finish the pending Pi native command first"))
   (if (agent-dash-pi-native-command-p session text)

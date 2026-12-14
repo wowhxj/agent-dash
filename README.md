@@ -49,6 +49,12 @@ Chats run in the background and can survive closing their buffer or Emacs. `C-c 
 
 Use `M-x agent-dash-select-model` to change models where supported. In Antigravity chats, use `/model` and `/thinking` to select a model and reasoning level. `@` references insert saved user/assistant dialogue into the outgoing message. `/` completion shows available backend commands; Pi also supports native login, logout and reload without sending those operations to the model.
 
+In Pi chats with `pi-interactive-shell` installed, `/attach <session-id>` opens a running background shell in Emacs. Use `/attach` to choose a session in the current Pi process. Ask Pi to launch interactive CLI commands with `mode: "dispatch", background: true` so you can attach. In the shell buffer, `RET` sends Enter, `C-c C-o` opens the URL at point, and `C-c C-q` detaches while leaving the shell running.
+
+Pi `/tree` switches to a selected history node, `/fork` forks at a user message, and `/clone` copies the current branch; the latter two switch to the new session. `/changelog` opens the Pi changelog, and `/export` supports HTML and the active branch as JSONL. Native operations including `/settings`, `/scoped-models`, and `/import` are not yet implemented.
+
+Extension select, confirm and input dialogs work in chat. Commands requiring Pi custom terminal components, such as `/usage`, `/btw`, and interactive `/spawn`, cannot render in RPC mode and report an error.
+
 During a run, normal sends enter the local follow-up queue. Queued drafts can be reviewed, reordered, edited or deleted before delivery; delivered messages cannot be withdrawn. During a DSH run, `C-c C-s` submits a steer directly. Pressing `s` on a queued item also submits it as steering. Pausing the queue stages steering locally. To deliver a staged steer manually, select it during a run and press `x`. **Queues are not persisted across Emacs restarts.**
 
 Images support PNG, JPEG, GIF and WebP. File attachment works without a clipboard tool. Clipboard paste needs `pngpaste` on macOS, or `wl-paste` / `xclip` on Linux. A backend that does not support images rejects the attachment rather than silently dropping it.
