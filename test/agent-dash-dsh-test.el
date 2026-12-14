@@ -22,7 +22,7 @@
                (lambda (method &optional args _retry)
                  (push (cons method args) calls)
                  (pcase method
-                   ("session/modelCatalog"
+                   ("models/catalog"
                     (agent-dash-json-read
                      "{\"groups\":[{\"id\":\"proxy\",\"models\":[{\"id\":\"org/model\"}]},{\"id\":\"other\",\"models\":[{\"id\":\"org/model\"}]}]}"))
                    ("session/selectModel"
@@ -48,6 +48,29 @@
           (should (agent-dash-input-dispatch "/model"))
           (should (equal (plist-get (plist-get (cdr (car calls)) :request) :provider) "other")))))))
 
+(ert-deftest agent-dash-dsh-test-legacy-model-catalog ()
+  "Fall back to the legacy route only when the current route returns 404."
+  (let ((session (agent-dash-session-create 'dsh "/tmp"))
+        (agent-dash-dsh--host '(:base "http://localhost/" :cookie "test"))
+        (status 404)
+        calls)
+    (cl-letf (((symbol-function 'agent-dash-dsh--retrieve)
+               (lambda (url _method body _cookie)
+                 (push url calls)
+                 (if (string-suffix-p "/models/catalog" url)
+                     (list status nil "")
+                   (list 200 nil
+                         (json-serialize
+                          (list :rpcId (agent-dash-jget (agent-dash-json-read body) "rpcId")
+                                :result '(:ok t :value
+                                              (:groups [(:id "proxy" :models [(:id "model")])])))))))))
+      (should (equal (agent-dash-backend-models 'dsh session) '("proxy/model")))
+      (should (equal calls '("http://localhost/api/session/modelCatalog"
+                             "http://localhost/api/models/catalog")))
+      (setq status 500 calls nil)
+      (should-error (agent-dash-backend-models 'dsh session))
+      (should (equal calls '("http://localhost/api/models/catalog"))))))
+
 (ert-deftest agent-dash-dsh-test-thinking-command ()
   "Complete, select and reset an effort on the current provider's model."
   (let ((session (agent-dash-session-create 'dsh "/tmp"))
@@ -65,7 +88,7 @@
                 ((symbol-function 'agent-dash-dsh--call)
                  (lambda (method &optional args _retry)
                    (pcase method
-                     ("session/modelCatalog"
+                     ("models/catalog"
                       (agent-dash-json-read
                        (concat "{\"default\":{\"provider\":\"proxy\",\"model\":\"org/model\"},"
                                "\"groups\":[{\"id\":\"other\",\"models\":[{\"id\":\"org/model\"}]},"

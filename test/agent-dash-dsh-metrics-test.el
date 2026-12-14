@@ -132,7 +132,7 @@
   (let ((session (agent-dash-dsh-metrics-test-session)))
     (cl-letf (((symbol-function 'agent-dash-dsh--call)
                (lambda (endpoint params &rest _)
-                 (should (equal endpoint "session/modelCatalog"))
+                 (should (equal endpoint "models/catalog"))
                  (should (zerop (hash-table-count params)))
                  (agent-dash-json-read
                   (concat "{\"default\":{\"provider\":\"default-provider\","
@@ -169,7 +169,7 @@
   (let ((session (agent-dash-dsh-metrics-test-session)) sent handler)
     (cl-letf (((symbol-function 'agent-dash-dsh--call)
                (lambda (endpoint _params &rest _)
-                 (should (equal endpoint "session/modelCatalog"))
+                 (should (equal endpoint "models/catalog"))
                  (agent-dash-json-read "{}")))
               ((symbol-function 'agent-dash-dsh--socket)
                (lambda (on-open on-item &optional _on-close)

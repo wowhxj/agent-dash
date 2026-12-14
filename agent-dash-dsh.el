@@ -196,6 +196,8 @@ The cookie lives only in memory.")
                                      :windows (plist-get desktop :windows)
                                      :bridge (and desktop file)))))
 
+(define-error 'agent-dash-dsh-endpoint-not-found "DSH endpoint not found")
+
 (defun agent-dash-dsh--call (method args &optional retried)
   "Call Host RPC METHOD with ARGS plist; return its value or signal an error.
 When the Host answers 401 or not at all (a restarted Host), log in again
@@ -214,6 +216,8 @@ once; RETRIED marks that second attempt."
      ((and (memq (car reply) '(0 401)) (not retried))
       (setq agent-dash-dsh--host nil)
       (agent-dash-dsh--call method args t))
+     ((= (car reply) 404)
+      (signal 'agent-dash-dsh-endpoint-not-found (list (format "%s (HTTP 404)" method))))
      ((/= (car reply) 200) (error "DSH %s: HTTP %s" method (car reply)))
      (t
       (let* ((json (agent-dash-json-read (nth 2 reply)))
@@ -631,9 +635,13 @@ This runs on protocol input, never during display-only redraw."
 
 (defun agent-dash-dsh--read-model-catalog (session)
   "Fetch and cache the DSH model catalog for SESSION."
-  (agent-dash-set-data
-   session :model-catalog
-   (agent-dash-dsh--call "session/modelCatalog" (make-hash-table :test #'equal))))
+  (let ((args (make-hash-table :test #'equal)))
+    (agent-dash-set-data
+     session :model-catalog
+     (condition-case nil
+         (agent-dash-dsh--call "models/catalog" args)
+       (agent-dash-dsh-endpoint-not-found
+        (agent-dash-dsh--call "session/modelCatalog" args))))))
 
 (defun agent-dash-dsh--load-default-model (session)
   "Read SESSION's Host default model without selecting it or invoking inference."
