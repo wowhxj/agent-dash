@@ -133,7 +133,7 @@ Use `M-x customize-group RET agent-dash` for all options.
 
 | Variable | Purpose |
 |---|---|
-| `agent-dash-dsh-connection` | `auto` (default), `desktop` or `managed`; managed mode starts `dsh web` |
+| `agent-dash-dsh-connection` | `auto` (default) prefers Desktop and falls back to managed `dsh web`. It reuses the recorded Host type when resuming an open chat. `desktop` and `managed` select a Host explicitly. |
 | `agent-dash-dsh-permission` | New sessions default to `"danger-full-access"`. Set to `nil` to use the Host default. |
 | `agent-dash-notify` | Enable or disable background completion reminders |
 

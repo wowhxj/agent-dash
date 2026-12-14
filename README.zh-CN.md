@@ -133,7 +133,7 @@ node agent-dash-dsh-export.mjs codex "$ROLLOUT" "$SESSION_ID" "$PROJECT" "$PI_SE
 
 | 变量 | 用途 |
 |---|---|
-| `agent-dash-dsh-connection` | `auto`（默认）、`desktop` 或 `managed`；managed 模式启动 `dsh web` |
+| `agent-dash-dsh-connection` | `auto`（默认）优先连接 Desktop，找不到 Desktop 时使用托管 `dsh web`。恢复已打开的会话时沿用会话记录的 Host 类型。`desktop` 和 `managed` 可显式选择 Host。 |
 | `agent-dash-dsh-permission` | 新会话默认使用完全权限 `"danger-full-access"`。设为 `nil` 可沿用 Host 默认值。 |
 | `agent-dash-notify` | 开关后台任务结束提醒 |
 

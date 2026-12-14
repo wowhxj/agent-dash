@@ -23,7 +23,8 @@
 
 (defcustom agent-dash-dsh-connection 'auto
   "How to reach a DSH Host.
-`auto' uses DSH Desktop when its bridge file exists, else `managed'.
+`auto' prefers DSH Desktop and falls back to a managed Host.
+When resuming an open chat in `auto', reuse its recorded Host type.
 `desktop' requires the bridge.  `managed' runs `dsh web' detached."
   :type '(choice (const auto) (const desktop) (const managed)))
 
@@ -54,7 +55,31 @@ Resuming a session preserves its existing permission preset."
 The cookie lives only in memory.")
 
 (defvar agent-dash-dsh--events nil
-  "Plist (:socket WS :client ID) of the Host-wide `$events' stream.")
+  "Plist (:socket WS :client ID) of the default `$events' stream.")
+
+(cl-defstruct (agent-dash-dsh--link (:constructor agent-dash-dsh--make-link))
+  mode host events (waiting (make-hash-table :test #'equal)))
+
+(defvar agent-dash-dsh--links nil "Connection state by Host type.")
+(defvar agent-dash-dsh--link nil "Host connection for the current session operation.")
+(defvar agent-dash-dsh--session-list nil "Live DSH sessions of this Emacs.")
+
+(defun agent-dash-dsh--link-for (mode)
+  "Return the connection for MODE, or nil for default discovery."
+  (when mode
+    (or (alist-get mode agent-dash-dsh--links)
+        (setf (alist-get mode agent-dash-dsh--links)
+              (agent-dash-dsh--make-link :mode mode)))))
+
+(defun agent-dash-dsh--cached-host ()
+  "Return the authenticated Host for the current connection."
+  (if agent-dash-dsh--link (agent-dash-dsh--link-host agent-dash-dsh--link)
+    agent-dash-dsh--host))
+
+(defun agent-dash-dsh--set-cached-host (host)
+  "Set HOST for the current connection."
+  (if agent-dash-dsh--link (setf (agent-dash-dsh--link-host agent-dash-dsh--link) host)
+    (setq agent-dash-dsh--host host)))
 
 (cl-defmethod agent-dash-backend-capabilities ((_ (eql dsh)))
   "DSH implementation of `agent-dash-backend-capabilities'."
@@ -178,13 +203,18 @@ The cookie lives only in memory.")
       (while (not result) (accept-process-output nil 0.02)))
     result))
 
+(defun agent-dash-dsh--default-mode ()
+  "Return the configured Host type, resolving `auto' via the Desktop bridge."
+  (if (eq agent-dash-dsh-connection 'auto)
+      (if (file-exists-p (agent-dash-dsh--bridge-path)) 'desktop 'managed)
+    agent-dash-dsh-connection))
+
 (defun agent-dash-dsh--login ()
-  "Authenticate to the configured Host and return `agent-dash-dsh--host'."
-  (let* ((file (unless (eq agent-dash-dsh-connection 'managed)
-                 (agent-dash-dsh--bridge-path)))
-         (desktop (when (or (eq agent-dash-dsh-connection 'desktop)
-                            (and file (file-exists-p file)))
-                    (agent-dash-dsh--desktop-launch file)))
+  "Authenticate to the selected Host and cache the connection."
+  (let* ((mode (if agent-dash-dsh--link (agent-dash-dsh--link-mode agent-dash-dsh--link)
+                 (agent-dash-dsh--default-mode)))
+         (file (unless (eq mode 'managed) (agent-dash-dsh--bridge-path)))
+         (desktop (and file (agent-dash-dsh--desktop-launch file)))
          (launch (or (plist-get desktop :launch) (agent-dash-dsh--managed-launch)))
          (base (progn (string-match agent-dash-dsh--launch-regexp launch)
                       (match-string 1 launch)))
@@ -192,9 +222,9 @@ The cookie lives only in memory.")
     (unless (and (= (car reply) 303)
                  (string-match "^[Ss]et-[Cc]ookie: \\(dsh-auth-[^;\r\n]+\\)" (nth 1 reply)))
       (error "DSH Host refused login (HTTP %s)" (car reply)))
-    (setq agent-dash-dsh--host (list :base base :cookie (match-string 1 (nth 1 reply))
-                                     :windows (plist-get desktop :windows)
-                                     :bridge (and desktop file)))))
+    (agent-dash-dsh--set-cached-host
+     (list :base base :cookie (match-string 1 (nth 1 reply))
+           :windows (plist-get desktop :windows) :bridge (and desktop file)))))
 
 (define-error 'agent-dash-dsh-endpoint-not-found "DSH endpoint not found")
 
@@ -202,7 +232,16 @@ The cookie lives only in memory.")
   "Call Host RPC METHOD with ARGS plist; return its value or signal an error.
 When the Host answers 401 or not at all (a restarted Host), log in again
 once; RETRIED marks that second attempt."
-  (let* ((host (or agent-dash-dsh--host (agent-dash-dsh--login)))
+  (let* ((request (and (listp args) (plist-get args :request)))
+         (sid (or (and (listp args) (plist-get args :agentId))
+                  (and (listp request)
+                       (or (plist-get request :sessionId)
+                           (plist-get (plist-get request :address) :sessionId)))))
+         (session (and sid (seq-find (lambda (s) (equal sid (agent-dash-data s :sid)))
+                                     agent-dash-dsh--session-list)))
+         (agent-dash-dsh--link (or agent-dash-dsh--link
+                                   (and session (agent-dash-data session :dsh-link))))
+         (host (or (agent-dash-dsh--cached-host) (agent-dash-dsh--login)))
          (id (agent-dash-uuid))
          (reply (agent-dash-dsh--retrieve
                  (concat (plist-get host :base) "api/" method) "POST"
@@ -214,7 +253,7 @@ once; RETRIED marks that second attempt."
                  (plist-get host :cookie))))
     (cond
      ((and (memq (car reply) '(0 401)) (not retried))
-      (setq agent-dash-dsh--host nil)
+      (agent-dash-dsh--set-cached-host nil)
       (agent-dash-dsh--call method args t))
      ((= (car reply) 404)
       (signal 'agent-dash-dsh-endpoint-not-found (list (format "%s (HTTP 404)" method))))
@@ -231,14 +270,18 @@ once; RETRIED marks that second attempt."
 
 (defun agent-dash-dsh--socket (on-open on-item &optional on-close)
   "Open remote.mux with ON-OPEN, ON-ITEM and optional ON-CLOSE callbacks."
-  (let ((host (or agent-dash-dsh--host (agent-dash-dsh--login))))
+  (let ((host (or (agent-dash-dsh--cached-host) (agent-dash-dsh--login)))
+        (link agent-dash-dsh--link))
     (websocket-open
      (concat "ws" (string-remove-prefix "http" (plist-get host :base)) "api/remote.mux")
      :custom-header-alist (list (cons "Cookie" (plist-get host :cookie)))
      :on-open on-open
      :on-message (lambda (_ws frame)
-                   (funcall on-item (agent-dash-json-read (websocket-frame-payload frame))))
-     :on-close (or on-close #'ignore))))
+                   (let ((agent-dash-dsh--link link))
+                     (funcall on-item (agent-dash-json-read (websocket-frame-payload frame)))))
+     :on-close (lambda (ws)
+                 (when on-close
+                   (let ((agent-dash-dsh--link link)) (funcall on-close ws)))))))
 
 (defun agent-dash-dsh--open-frame (stream endpoint args)
   "Return the frame opening STREAM on ENDPOINT with ARGS."
@@ -550,35 +593,52 @@ This runs on protocol input, never during display-only redraw."
 (defvar agent-dash-dsh--waiting (make-hash-table :test #'equal)
   "Event id -> (SESSION . REQUEST) of interactions shown in a chat.")
 
+(defun agent-dash-dsh--event-state ()
+  "Return the event stream state for the current connection."
+  (if agent-dash-dsh--link (agent-dash-dsh--link-events agent-dash-dsh--link)
+    agent-dash-dsh--events))
+
+(defun agent-dash-dsh--set-event-state (events)
+  "Set EVENTS for the current connection."
+  (if agent-dash-dsh--link (setf (agent-dash-dsh--link-events agent-dash-dsh--link) events)
+    (setq agent-dash-dsh--events events)))
+
+(defun agent-dash-dsh--pending-events ()
+  "Return the pending interaction table for the current connection."
+  (if agent-dash-dsh--link (agent-dash-dsh--link-waiting agent-dash-dsh--link)
+    agent-dash-dsh--waiting))
+
 (defun agent-dash-dsh--events-result (event-id outcome)
   "Answer interaction EVENT-ID with OUTCOME plist."
   (agent-dash-dsh--call "$events/result"
-                        (list :clientId (plist-get agent-dash-dsh--events :client)
+                        (list :clientId (plist-get (agent-dash-dsh--event-state) :client)
                               :eventId event-id :outcome outcome)))
 
 (defun agent-dash-dsh--events-item (data)
   "Route $events frame DATA to the chat of its session."
   (let* ((value (agent-dash-jget data "value"))
-         (event-id (agent-dash-jget value "eventId")))
+         (event-id (agent-dash-jget value "eventId"))
+         (waiting (agent-dash-dsh--pending-events)))
     (when (equal (agent-dash-jget data "type") "item")
       (pcase (agent-dash-jget value "type")
-        ("ready" (setq agent-dash-dsh--events
-                       (plist-put agent-dash-dsh--events
-                                  :client (agent-dash-jget value "clientId"))))
+        ("ready" (agent-dash-dsh--set-event-state
+                  (plist-put (agent-dash-dsh--event-state)
+                             :client (agent-dash-jget value "clientId"))))
         ("cancel"
-         (when-let* ((entry (gethash event-id agent-dash-dsh--waiting)))
-           (remhash event-id agent-dash-dsh--waiting)
+         (when-let* ((entry (gethash event-id waiting)))
+           (remhash event-id waiting)
            (agent-dash-emit (car entry) (list :type 'request-done :id event-id))))
         ("waterfall"
          (let* ((request (agent-dash-jget value "request"))
-                (session (seq-find (lambda (s) (and (eq (agent-dash-session-backend s) 'dsh)
+                (session (seq-find (lambda (s) (and (eq (agent-dash-data s :dsh-link)
+                                                        agent-dash-dsh--link)
                                                     (equal (agent-dash-data s :sid)
                                                            (agent-dash-jget value "agentId"))))
                                    (agent-dash-dsh--sessions))))
            (if (not session)
                ;; Not ours: let another client (Desktop, a browser) answer.
                (agent-dash-dsh--events-result event-id '(:kind "next"))
-             (puthash event-id (cons session request) agent-dash-dsh--waiting)
+             (puthash event-id (cons session request) waiting)
              (agent-dash-emit
               session
               (pcase (agent-dash-jget value "event")
@@ -597,8 +657,6 @@ This runs on protocol input, never during display-only redraw."
                                        :multi (agent-dash-jget q "multiSelect")))
                                (agent-dash-jget request "questions")))))))))))))
 
-(defvar agent-dash-dsh--session-list nil "Live DSH sessions of this Emacs.")
-
 (defun agent-dash-dsh--sessions ()
   "Return the live DSH sessions."
   (setq agent-dash-dsh--session-list
@@ -607,35 +665,38 @@ This runs on protocol input, never during display-only redraw."
 
 (defun agent-dash-dsh--ensure-events ()
   "Subscribe once to the Host-wide $events stream."
-  (unless (and (plist-get agent-dash-dsh--events :socket)
-               (memq (websocket-ready-state (plist-get agent-dash-dsh--events :socket))
-                     '(open connecting)))
-    (setq agent-dash-dsh--events
-          (list :socket (agent-dash-dsh--socket
-                         (lambda (ws)
-                           (websocket-send-text
-                            ws (agent-dash-dsh--open-frame "dsh-events" "$events"
-                                                           (make-hash-table))))
-                         #'agent-dash-dsh--events-item
-                         (lambda (ws)
-                           (when (eq ws (plist-get agent-dash-dsh--events :socket))
-                             (setq agent-dash-dsh--events nil)
-                             ;; Old client IDs can no longer answer these requests.
-                             (maphash
-                              (lambda (id entry)
-                                (agent-dash-emit
-                                 (car entry) (list :type 'request-done :id id
-                                                   :status 'interrupted)))
-                              agent-dash-dsh--waiting)
-                             (clrhash agent-dash-dsh--waiting)
-                             (dolist (session agent-dash-dsh--session-list)
-                               (agent-dash-dsh--disconnected session)))))))))
+  (let ((socket (plist-get (agent-dash-dsh--event-state) :socket)))
+    (unless (and socket (memq (websocket-ready-state socket) '(open connecting)))
+      (agent-dash-dsh--set-event-state
+       (list :socket (agent-dash-dsh--socket
+                      (lambda (ws)
+                        (websocket-send-text
+                         ws (agent-dash-dsh--open-frame "dsh-events" "$events"
+                                                        (make-hash-table))))
+                      #'agent-dash-dsh--events-item
+                      #'agent-dash-dsh--events-closed))))))
+
+(defun agent-dash-dsh--events-closed (socket)
+  "Clear the pending interactions when the current event SOCKET closes."
+  (when (eq socket (plist-get (agent-dash-dsh--event-state) :socket))
+    (agent-dash-dsh--set-event-state nil)
+    ;; Old client IDs can no longer answer these requests.
+    (let ((waiting (agent-dash-dsh--pending-events)))
+      (maphash (lambda (id entry)
+                 (agent-dash-emit (car entry) (list :type 'request-done :id id
+                                                    :status 'interrupted)))
+               waiting)
+      (clrhash waiting))
+    (dolist (session agent-dash-dsh--session-list)
+      (when (eq (agent-dash-data session :dsh-link) agent-dash-dsh--link)
+        (agent-dash-dsh--disconnected session)))))
 
 ;;;; Backend methods
 
 (defun agent-dash-dsh--read-model-catalog (session)
   "Fetch and cache the DSH model catalog for SESSION."
-  (let ((args (make-hash-table :test #'equal)))
+  (let ((args (make-hash-table :test #'equal))
+        (agent-dash-dsh--link (agent-dash-data session :dsh-link)))
     (agent-dash-set-data
      session :model-catalog
      (condition-case nil
@@ -672,19 +733,20 @@ This runs on protocol input, never during display-only redraw."
   "Reconnect SESSION without prompting, cancelling or changing permissions."
   (agent-dash-set-data session :reconnect-timer nil)
   (unless (agent-dash-data session :detached)
-    (let ((old (agent-dash-data session :socket)))
+    (let ((old (agent-dash-data session :socket))
+          (agent-dash-dsh--link (agent-dash-data session :dsh-link)))
       (agent-dash-set-data session :socket nil)
-      (when (and old (websocket-openp old)) (websocket-close old)))
-    (condition-case err
-        (progn
-          ;; Desktop may have restarted and published a new bridge URL.
-          (setq agent-dash-dsh--host nil)
-          (agent-dash-dsh--ensure-events)
-          (agent-dash-dsh--follow session))
-      (error
-       (agent-dash-emit session (list :type 'notice :id "dsh-reconnect-error"
-                                      :level 'warning :text (error-message-string err)))
-       (agent-dash-dsh--disconnected session)))))
+      (when (and old (websocket-openp old)) (websocket-close old))
+      (condition-case err
+          (progn
+            ;; Desktop may have restarted and published a new bridge URL.
+            (agent-dash-dsh--set-cached-host nil)
+            (agent-dash-dsh--ensure-events)
+            (agent-dash-dsh--follow session))
+        (error
+         (agent-dash-emit session (list :type 'notice :id "dsh-reconnect-error"
+                                        :level 'warning :text (error-message-string err)))
+         (agent-dash-dsh--disconnected session))))))
 
 (defun agent-dash-dsh--follow (session)
   "Follow SESSION's events on a new websocket."
@@ -735,43 +797,57 @@ This runs on protocol input, never during display-only redraw."
   "Return the directory of DSH chats kept open across Emacs restarts."
   (expand-file-name "dsh-live/" agent-dash-directory))
 
-(defun agent-dash-dsh--remember-chat (sid open)
-  "Remember SID as an OPEN chat or clear its marker when explicitly closed."
+(defun agent-dash-dsh--chat-marker (sid)
+  "Return the filename of the open-chat marker for valid SID."
   (when (and (stringp sid) (string-match-p "\\`[[:alnum:]_-][[:alnum:]_.-]*\\'" sid))
-    (let* ((dir (agent-dash-dsh--live-directory))
-           (file (expand-file-name sid dir)))
-      (if open
-          (progn
-            (make-directory dir t)
-            (write-region "" nil file nil 'silent))
-        (condition-case nil
-            (delete-file file)
-          (file-missing nil))))))
+    (expand-file-name sid (agent-dash-dsh--live-directory))))
+
+(defun agent-dash-dsh--remember-chat (sid mode)
+  "Record the Host MODE of open chat SID, or remove its marker if MODE is nil."
+  (when-let* ((file (agent-dash-dsh--chat-marker sid)))
+    (if mode
+        (progn
+          (make-directory (file-name-directory file) t)
+          (write-region (symbol-name mode) nil file nil 'silent))
+      (condition-case nil
+          (delete-file file)
+        (file-missing nil)))))
+
+(defun agent-dash-dsh--resume-mode (sid)
+  "Read the Host type from SID's open-chat marker in `auto' mode."
+  (when (eq agent-dash-dsh-connection 'auto)
+    (when-let* ((file (agent-dash-dsh--chat-marker sid)) ((file-readable-p file)))
+      (with-temp-buffer
+        (insert-file-contents file nil 0 16)
+        (pcase (buffer-string) ("desktop" 'desktop) ("managed" 'managed))))))
 
 (cl-defmethod agent-dash-backend-start ((_ (eql dsh)) session &optional resume-id)
   "DSH `agent-dash-backend-start' for SESSION and RESUME-ID."
-  (let ((sid (or resume-id
-                 (let* ((root (directory-file-name (agent-dash-session-root session)))
-                        (host (and (executable-find "wslpath")
-                                   (or agent-dash-dsh--host (agent-dash-dsh--login))))
-                        (path (if (plist-get host :windows)
-                                  (or (agent-dash-wslpath "-w" root)
-                                      (user-error "Cannot map %s to a Windows DSH path" root))
-                                root))
-                        (workspace (agent-dash-jget
-                                    (agent-dash-dsh--call "workspace/create"
-                                                          (list :request (list :path path)))
-                                    "workspace" "workspaceId")))
-                   (agent-dash-jget
-                    (agent-dash-dsh--call "session/create"
-                                          (list :request (if workspace
-                                                             (list :workspaceId workspace
-                                                                   :agentPreset "standard")
-                                                           (list :cwd path
-                                                                 :agentPreset "standard"))))
-                    "sessionId")))))
+  (let* ((mode (or (agent-dash-dsh--resume-mode resume-id) (agent-dash-dsh--default-mode)))
+         (agent-dash-dsh--link (agent-dash-dsh--link-for mode))
+         (sid (or resume-id
+                  (let* ((root (directory-file-name (agent-dash-session-root session)))
+                         (host (and (executable-find "wslpath")
+                                    (or (agent-dash-dsh--cached-host) (agent-dash-dsh--login))))
+                         (path (if (plist-get host :windows)
+                                   (or (agent-dash-wslpath "-w" root)
+                                       (user-error "Cannot map %s to a Windows DSH path" root))
+                                 root))
+                         (workspace (agent-dash-jget
+                                     (agent-dash-dsh--call "workspace/create"
+                                                           (list :request (list :path path)))
+                                     "workspace" "workspaceId")))
+                    (agent-dash-jget
+                     (agent-dash-dsh--call "session/create"
+                                           (list :request (if workspace
+                                                              (list :workspaceId workspace
+                                                                    :agentPreset "standard")
+                                                            (list :cwd path
+                                                                  :agentPreset "standard"))))
+                     "sessionId")))))
     (unless sid (error "DSH Host did not return a session id"))
     (agent-dash-set-data session :sid sid)
+    (agent-dash-set-data session :dsh-link agent-dash-dsh--link)
     (agent-dash-set-data session :detached nil)
     (when (and (not resume-id) agent-dash-dsh-permission)
       (agent-dash-backend-send
@@ -779,7 +855,7 @@ This runs on protocol input, never during display-only redraw."
     (push session agent-dash-dsh--session-list)
     (agent-dash-dsh--ensure-events)
     (agent-dash-dsh--follow session)
-    (agent-dash-dsh--remember-chat sid t)))
+    (agent-dash-dsh--remember-chat sid mode)))
 
 (cl-defmethod agent-dash-backend-models ((_ (eql dsh)) session)
   "Return provider-qualified model choices for SESSION from the DSH catalog."
@@ -862,22 +938,23 @@ This runs on protocol input, never during display-only redraw."
 
 (defun agent-dash-dsh--prompt (session text mode &optional images)
   "Submit TEXT and optional IMAGES as a normal prompt to SESSION using MODE."
-  (when (and (agent-dash-data session :queue-sending) (not agent-dash-dsh--host))
-    (user-error "Reconnect DSH before sending the local queue"))
-  (apply #'agent-dash-dsh--call
-         "session/prompt"
-         (list :request (list :requestId (agent-dash-uuid)
-                              :sessionId (agent-dash-data session :sid)
-                              :mode (if (eq mode 'steer) "steer" "queue")
-                              :content (vconcat
-                                        (unless (string-empty-p text)
-                                          (list (list :type "text" :text text)))
-                                        (mapcar (lambda (image)
-                                                  (list :type "image"
-                                                        :mediaType (plist-get image :mime-type)
-                                                        :data (plist-get image :data))) images))))
-         ;; A lost reply must never automatically replay a queued model request.
-         (when (agent-dash-data session :queue-sending) '(t))))
+  (let ((agent-dash-dsh--link (agent-dash-data session :dsh-link)))
+    (when (and (agent-dash-data session :queue-sending) (not (agent-dash-dsh--cached-host)))
+      (user-error "Reconnect DSH before sending the local queue"))
+    (apply #'agent-dash-dsh--call
+           "session/prompt"
+           (list :request (list :requestId (agent-dash-uuid)
+                                :sessionId (agent-dash-data session :sid)
+                                :mode (if (eq mode 'steer) "steer" "queue")
+                                :content (vconcat
+                                          (unless (string-empty-p text)
+                                            (list (list :type "text" :text text)))
+                                          (mapcar (lambda (image)
+                                                    (list :type "image"
+                                                          :mediaType (plist-get image :mime-type)
+                                                          :data (plist-get image :data))) images))))
+           ;; A lost reply must never automatically replay a queued model request.
+           (when (agent-dash-data session :queue-sending) '(t)))))
 
 (cl-defmethod agent-dash-backend-commands ((_ (eql dsh)) session)
   "Read SESSION's Host commands and registered skills without invoking a model."
@@ -931,11 +1008,13 @@ This runs on protocol input, never during display-only redraw."
   "DSH `agent-dash-backend-quit' for SESSION: only detach; the Host keeps it."
   (agent-dash-backend-detach 'dsh session))
 
-(cl-defmethod agent-dash-backend-respond ((_ (eql dsh)) _session request answer)
-  "DSH `agent-dash-backend-respond' for REQUEST and ANSWER."
-  (let* ((id (plist-get request :id))
-         (raw (cdr (gethash id agent-dash-dsh--waiting))))
-    (remhash id agent-dash-dsh--waiting)
+(cl-defmethod agent-dash-backend-respond ((_ (eql dsh)) session request answer)
+  "Answer DSH REQUEST in SESSION with ANSWER."
+  (let* ((agent-dash-dsh--link (and session (agent-dash-data session :dsh-link)))
+         (waiting (agent-dash-dsh--pending-events))
+         (id (plist-get request :id))
+         (raw (cdr (gethash id waiting))))
+    (remhash id waiting)
     (agent-dash-dsh--events-result
      id
      (if (eq (plist-get request :kind) 'permission)
