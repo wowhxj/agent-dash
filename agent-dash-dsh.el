@@ -24,8 +24,8 @@
 (defcustom agent-dash-dsh-connection 'auto
   "How to reach a DSH Host.
 `auto' prefers DSH Desktop and falls back to a managed Host.
-When resuming an open chat in `auto', reuse its recorded Host type.
-`desktop' requires the bridge.  `managed' runs `dsh web' detached."
+The Hub prefers the current writer over a previously recorded Host.
+`desktop' requires the bridge; `managed' runs `dsh web'."
   :type '(choice (const auto) (const desktop) (const managed)))
 
 (defcustom agent-dash-dsh-executable "dsh"
@@ -62,6 +62,7 @@ The cookie lives only in memory.")
 
 (defvar agent-dash-dsh--links nil "Connection state by Host type.")
 (defvar agent-dash-dsh--link nil "Host connection for the current session operation.")
+(defvar agent-dash-dsh--open-mode nil "Host selected by a Hub row for a saved chat.")
 (defvar agent-dash-dsh--session-list nil "Live DSH sessions of this Emacs.")
 
 (defun agent-dash-dsh--link-for (mode)
@@ -802,28 +803,57 @@ This runs on protocol input, never during display-only redraw."
   (when (and (stringp sid) (string-match-p "\\`[[:alnum:]_-][[:alnum:]_.-]*\\'" sid))
     (expand-file-name sid (agent-dash-dsh--live-directory))))
 
+(defun agent-dash-dsh--owner-file (sid)
+  "Return the persistent Host ownership file for valid SID."
+  (when (agent-dash-dsh--chat-marker sid)
+    (expand-file-name sid (expand-file-name "dsh-owners/" agent-dash-directory))))
+
 (defun agent-dash-dsh--remember-chat (sid mode)
-  "Record the Host MODE of open chat SID, or remove its marker if MODE is nil."
+  "Record SID's Host MODE and open state, or clear only the open state."
   (when-let* ((file (agent-dash-dsh--chat-marker sid)))
     (if mode
-        (progn
-          (make-directory (file-name-directory file) t)
-          (write-region (symbol-name mode) nil file nil 'silent))
+        (dolist (target (list (agent-dash-dsh--owner-file sid) file))
+          (make-directory (file-name-directory target) t)
+          (write-region (symbol-name mode) nil target nil 'silent))
       (condition-case nil
           (delete-file file)
         (file-missing nil)))))
 
 (defun agent-dash-dsh--resume-mode (sid)
-  "Read the Host type from SID's open-chat marker in `auto' mode."
-  (when (eq agent-dash-dsh-connection 'auto)
-    (when-let* ((file (agent-dash-dsh--chat-marker sid)) ((file-readable-p file)))
-      (with-temp-buffer
-        (insert-file-contents file nil 0 16)
-        (pcase (buffer-string) ("desktop" 'desktop) ("managed" 'managed))))))
+  "Read SID's recorded Host, including legacy open-chat markers."
+  (seq-some (lambda (file)
+              (when (and file (file-readable-p file))
+                (with-temp-buffer
+                  (insert-file-contents file nil 0 16)
+                  (pcase (buffer-string) ("desktop" 'desktop) ("managed" 'managed)))))
+            (list (agent-dash-dsh--owner-file sid) (agent-dash-dsh--chat-marker sid))))
+
+(defun agent-dash-dsh--current-writer (sid)
+  "Return SID's current writer if it is unambiguous."
+  (let* ((writers (agent-dash-dsh--writer-snapshot (agent-dash-dsh--inventory-modes)))
+         (writer (and writers (gethash sid writers))))
+    (and (memq writer '(desktop managed)) writer)))
+
+(defun agent-dash-dsh--check-chat-host (session)
+  "Reconnect idle SESSION if its writer changed while the Hub was open."
+  (let* ((sid (agent-dash-data session :sid))
+         (link (agent-dash-data session :dsh-link))
+         (writer (agent-dash-dsh--current-writer sid)))
+    (when (and writer (not (and link (eq writer (agent-dash-dsh--link-mode link)))))
+      (if (or (not (eq (agent-dash-session-state session) 'idle))
+              (agent-dash-session-requests session)
+              (and (fboundp 'agent-dash-queue-managed-p) (agent-dash-queue-managed-p session)))
+          (message "DSH writer changed; finish pending work before reconnecting")
+        (when-let* ((timer (agent-dash-data session :reconnect-timer))) (cancel-timer timer))
+        (agent-dash-set-data session :dsh-link (agent-dash-dsh--link-for writer))
+        (agent-dash-dsh--reconnect session)
+        (agent-dash-dsh--remember-chat sid writer)))))
 
 (cl-defmethod agent-dash-backend-start ((_ (eql dsh)) session &optional resume-id)
   "DSH `agent-dash-backend-start' for SESSION and RESUME-ID."
-  (let* ((mode (or (agent-dash-dsh--resume-mode resume-id) (agent-dash-dsh--default-mode)))
+  (let* ((mode (or (and resume-id (agent-dash-dsh--current-writer resume-id))
+                   (and resume-id agent-dash-dsh--open-mode)
+                   (agent-dash-dsh--resume-mode resume-id) (agent-dash-dsh--default-mode)))
          (agent-dash-dsh--link (agent-dash-dsh--link-for mode))
          (sid (or resume-id
                   (let* ((root (directory-file-name (agent-dash-session-root session)))
@@ -1098,8 +1128,9 @@ This runs on protocol input, never during display-only redraw."
 
 (cl-defmethod agent-dash-backend-history-items ((_ (eql dsh)) row)
   "Read saved dialogue and images for ROW."
-  (let ((id (plist-get row :id))
-        (session (agent-dash-session-create 'dsh (or (plist-get row :root) default-directory))))
+  (let* ((id (plist-get row :id))
+         (agent-dash-dsh--link (agent-dash-dsh--link-for (plist-get row :dsh-mode)))
+         (session (agent-dash-session-create 'dsh (or (plist-get row :root) default-directory))))
     (agent-dash-set-data session :sid id)
     (agent-dash-dsh--dialogue id session)))
 
@@ -1166,21 +1197,97 @@ This runs on protocol input, never during display-only redraw."
           :time (/ (or time (agent-dash-jget item "updatedAt") 0) 1000.0) :exact (and time t)
           :running (or (agent-dash-jget item "running") (and (member id open) t)))))
 
+(defun agent-dash-dsh--inventory-modes ()
+  "Return existing DSH Host types without starting a managed Host."
+  (let ((bridge (agent-dash-dsh--bridge-path)) modes)
+    (when (file-exists-p bridge) (push 'desktop modes))
+    (when (agent-dash-holder-alive-p (agent-dash-holder-dir 'dsh "host"))
+      (push 'managed modes))
+    (nreverse modes)))
+
+(defun agent-dash-dsh--host-pid (mode)
+  "Return the local process ID of Host MODE, if available."
+  (if (eq mode 'managed)
+      (agent-dash-holder-pid (agent-dash-holder-dir 'dsh "host"))
+    (with-temp-buffer
+      (insert-file-contents (agent-dash-dsh--bridge-path))
+      (let ((bridge (agent-dash-json-read (buffer-string))))
+        (unless (equal (agent-dash-jget bridge "launch" "encoding") "dpapi-current-user")
+          (agent-dash-jget bridge "pid"))))))
+
+(defun agent-dash-dsh--writer-snapshot (modes)
+  "Map session IDs to writers in MODES, or return nil if inspection failed.
+Only count writable session.lock handles.  An idle Host may retain one."
+  (condition-case nil
+      (let ((program (executable-find "lsof"))
+            (writers (make-hash-table :test #'equal)) pids seen mode writable)
+        (dolist (host modes)
+          (let ((pid (agent-dash-dsh--host-pid host)))
+            (when (and (integerp pid) (> pid 0)) (push (cons pid host) pids))))
+        (when (and program pids (= (length pids) (length modes)))
+          (with-temp-buffer
+            (when (eql 0 (call-process program nil '(t nil) nil "-nP" "-p"
+                                       (mapconcat (lambda (p) (number-to-string (car p))) pids ",")
+                                       "-Fpan"))
+              (goto-char (point-min))
+              (while (not (eobp))
+                (cond
+                 ((looking-at "p\\([0-9]+\\)$")
+                  (setq mode (alist-get (string-to-number (match-string 1)) pids) writable nil)
+                  (when mode (cl-pushnew mode seen)))
+                 ((looking-at "f") (setq writable nil))
+                 ((looking-at "a[wu]$") (setq writable t))
+                 ((and mode writable (looking-at "n.*/\\([^/\n]+\\)/session\\.lock$"))
+                  (let* ((id (match-string 1)) (old (gethash id writers)))
+                    (puthash id (if (and old (not (eq old mode))) 'unknown mode) writers))))
+                (forward-line 1))
+              (when (= (length seen) (length modes)) writers)))))
+    (error nil)))
+
 (cl-defmethod agent-dash-backend-sessions ((_ (eql dsh)) root)
-  "DSH `agent-dash-backend-sessions' for ROOT."
+  "List ROOT sessions from each available DSH Host, merging shared history."
   (let* ((want (and root (directory-file-name (expand-file-name root))))
          (dir (agent-dash-dsh--live-directory))
-         (open (when (file-directory-p dir) (directory-files dir nil nil t))))
-    (sort
-     (delq nil
-           (mapcar (lambda (item)
-                     (let ((cwd (agent-dash-jget item "cwd")))
-                       (when (or (not want) (equal (agent-dash-wsl-local-path cwd) want))
-                         (agent-dash-dsh--session-row item open))))
-                   (agent-dash-jget (agent-dash-dsh--call "session/list"
-                                                          (list :_request (make-hash-table)))
-                                    "items")))
-     (lambda (a b) (> (plist-get a :time) (plist-get b :time))))))
+         (open (when (file-directory-p dir) (directory-files dir nil nil t)))
+         (table (make-hash-table :test #'equal))
+         (modes (agent-dash-dsh--inventory-modes)) errors success ids rows)
+    (unless modes (error "No running DSH Desktop or managed Web Host"))
+    (dolist (mode modes)
+      (condition-case err
+          (let* ((agent-dash-dsh--link (agent-dash-dsh--link-for mode))
+                 (items (agent-dash-jget (agent-dash-dsh--call
+                                          "session/list" (list :_request (make-hash-table)))
+                                         "items")))
+            (setq success t)
+            (dolist (item items)
+              (let* ((id (agent-dash-jget item "sessionId"))
+                     (entry (gethash id table)))
+                (when id
+                  (unless entry (push id ids))
+                  (puthash id (cons (cons mode item) entry) table)))))
+        (error (push (format "DSH %s: %s" mode (error-message-string err)) errors))))
+    (unless success (error "%s" (string-join (nreverse errors) "; ")))
+    (dolist (warning errors) (push warning agent-dash-history-warnings))
+    (let ((writers (agent-dash-dsh--writer-snapshot modes))
+          (default (agent-dash-dsh--default-mode)))
+      (dolist (id (nreverse ids))
+        (let* ((entries (gethash id table))
+               (hosts (mapcar #'car entries))
+               (running (seq-find (lambda (entry) (agent-dash-jget (cdr entry) "running")) entries))
+               (writer (if writers (gethash id writers) 'unknown))
+               (recorded (agent-dash-dsh--resume-mode id))
+               (mode (or (and (memq writer hosts) writer)
+                         (car running) (and (memq recorded hosts) recorded)
+                         (and (memq default hosts) default) (car hosts)))
+               (item (cdr (assq mode entries)))
+               (cwd (agent-dash-jget item "cwd"))
+               (agent-dash-dsh--link (agent-dash-dsh--link-for mode)))
+          (when (or (not want) (equal (agent-dash-wsl-local-path cwd) want))
+            (push (append (agent-dash-dsh--session-row item open)
+                          (list :dsh-hosts hosts :dsh-mode mode
+                                :dsh-owner writer :dsh-recorded recorded))
+                  rows)))))
+    (sort (nreverse rows) (lambda (a b) (> (plist-get a :time) (plist-get b :time))))))
 
 (provide 'agent-dash-dsh)
 ;;; agent-dash-dsh.el ends here

@@ -55,6 +55,8 @@ Images support PNG, JPEG, GIF and WebP. File attachment works without a clipboar
 
 ## Session Hub
 
+The Hub merges shared DSH history. Press `g` to refresh the `lsof` snapshot of writable `session.lock` handles on Desktop and the managed Web Host. `dsh:D` indicates Desktop, `dsh:W` indicates Web, `dsh` means neither was observed holding the lock, and `dsh:?` means the check was inconclusive. Details show the writer, resume target and last Host separately. Browsing the Hub does not start a stopped Web Host.
+
 The summary column shows an AI summary when available, otherwise the first user message. The latest user message is shown separately. Press `g` to refresh after new activity. Use `a y` to filter for Antigravity. Its first and last user messages are loaded from history in the background, including sessions whose original project directory is missing.
 
 | Key | Action |
@@ -133,7 +135,7 @@ Use `M-x customize-group RET agent-dash` for all options.
 
 | Variable | Purpose |
 |---|---|
-| `agent-dash-dsh-connection` | `auto` (default) prefers Desktop and falls back to managed `dsh web`. It reuses the recorded Host type when resuming an open chat. `desktop` and `managed` select a Host explicitly. |
+| `agent-dash-dsh-connection` | `auto` (default) prefers Desktop and falls back to managed `dsh web`; `desktop` and `managed` select the Host for new chats. The Hub prefers the current writer when resuming a session. |
 | `agent-dash-dsh-permission` | New sessions default to `"danger-full-access"`. Set to `nil` to use the Host default. |
 | `agent-dash-notify` | Enable or disable background completion reminders |
 

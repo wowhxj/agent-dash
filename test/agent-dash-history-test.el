@@ -481,7 +481,8 @@ INSERT INTO items VALUES(1); PRAGMA wal_checkpoint(TRUNCATE);")
 
 (ert-deftest agent-dash-history-test-dsh-counts-empty-but-does-not-read-it ()
   (let (prompts-read)
-    (cl-letf (((symbol-function 'agent-dash-dsh--call)
+    (cl-letf (((symbol-function 'agent-dash-dsh--inventory-modes) (lambda () '(desktop)))
+              ((symbol-function 'agent-dash-dsh--call)
                (lambda (_method _params)
                  (agent-dash-json-read
                   (concat "{\"items\":[{\"sessionId\":\"empty\",\"cwd\":\"/tmp/p\",\"blank\":true},"

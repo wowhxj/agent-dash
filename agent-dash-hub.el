@@ -60,6 +60,7 @@ Sessions recorded under OLD are shown and opened from NEW.  Set with
 
 (defvar agent-dash-dsh--host)
 (declare-function agent-dash-dsh--login "agent-dash-dsh")
+(declare-function agent-dash-dsh--check-chat-host "agent-dash-dsh" (session))
 (declare-function agent-dash-dsh--call "agent-dash-dsh" (method args &optional retried))
 (defconst agent-dash-hub--agy-convert-file
   (expand-file-name "agent-dash-agy-convert.mjs"
@@ -467,6 +468,18 @@ occupy more pixels than `string-width' predicts in graphical Emacs."
            (make-string (plist-get layout :status) ?\s) "\n")
    'face 'bold))
 
+(defvar agent-dash-dsh--open-mode)
+
+(defun agent-dash-hub--row-agent-label (row)
+  "Return the agent column label for ROW, including the observed DSH writer."
+  (if (eq (plist-get row :backend) 'dsh)
+      (pcase (plist-get row :dsh-owner)
+        ('desktop (propertize "dsh:D" 'help-echo "Desktop 持有写锁"))
+        ('managed (propertize "dsh:W" 'help-echo "Web 持有写锁"))
+        ('unknown (propertize "dsh:?" 'help-echo "无法确认写锁归属"))
+        (_ (propertize "dsh" 'help-echo "未检测到 Desktop 或 Web 持有写锁")))
+    (symbol-name (plist-get row :backend))))
+
 (defun agent-dash-hub--label (row layout)
   "Return the table line of ROW with LAYOUT."
   (let* ((summary (agent-dash-hub--summary-text row))
@@ -480,7 +493,7 @@ occupy more pixels than `string-width' predicts in graphical Emacs."
       (agent-dash-hub--prefix
        layout (concat (if (gethash (plist-get row :key) (agent-dash-hub--selection)) "*" " ")
                       (if (gethash (plist-get row :key) agent-dash-hub--marks) "D" " "))
-       (symbol-name (plist-get row :backend))
+       (agent-dash-hub--row-agent-label row)
        (if (agent-dash-hub-live-p row)
            (propertize "●" 'face 'success 'help-echo "后台实例运行中或聊天已打开")
          " ")
@@ -926,11 +939,15 @@ Candidates keep the list order and show the table header as their group."
   "Open ROW: switch to its live chat, or resume it."
   (let ((chat (agent-dash-hub--chat (plist-get row :backend) (plist-get row :id))))
     (if chat
-        (agent-dash-hub--show (agent-dash-session-buffer chat))
+        (progn
+          (when (eq (plist-get row :backend) 'dsh)
+            (agent-dash-dsh--check-chat-host chat))
+          (agent-dash-hub--show (agent-dash-session-buffer chat)))
       (when (plist-get row :missing)
         (user-error "项目目录不存在：%s；按 D 重定向" (plist-get row :root)))
-      (agent-dash-open (plist-get row :backend) (or (plist-get row :root) default-directory)
-                       (plist-get row :id)))))
+      (let ((agent-dash-dsh--open-mode (plist-get row :dsh-mode)))
+        (agent-dash-open (plist-get row :backend) (or (plist-get row :root) default-directory)
+                         (plist-get row :id))))))
 
 (defun agent-dash-hub-open ()
   "Open the session at point, or switch to its live chat."
@@ -1929,6 +1946,14 @@ Candidates keep the list order and show the table header as their group."
                     (plist-get row :backend) (plist-get row :id)
                     (or (plist-get row :root) "unknown")
                     (or (plist-get row :file) "unknown"))
+            (when (plist-get row :dsh-hosts)
+              (format "DSH writer: %s\nResume Host: %s\nLast Host: %s\n"
+                      (pcase (plist-get row :dsh-owner)
+                        ('desktop "Desktop") ('managed "Web") ('unknown "unknown")
+                        (_ "none detected"))
+                      (if (eq (plist-get row :dsh-mode) 'managed) "Web" "Desktop")
+                      (pcase (plist-get row :dsh-recorded)
+                        ('desktop "Desktop") ('managed "Web") (_ "unknown"))))
             (format "Time: %s（%s）\nRunning: %s\n" (agent-dash-hub-time row t)
                     (if (plist-get row :exact) "最后一条用户消息" "来源时间")
                     (if (agent-dash-hub-live-p row) "yes" "no"))

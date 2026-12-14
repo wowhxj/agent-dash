@@ -55,6 +55,8 @@
 
 ## 会话 Hub
 
+Hub 合并 DSH Desktop 和 agent-dash 托管的 Web 的共享历史。按 `g` 刷新时，通过 `lsof` 检查两个 Host 打开的可写 `session.lock`。`dsh:D` 表示 Desktop 持有写锁，`dsh:W` 表示 Web 持有写锁，`dsh` 表示两端均未检测到写锁，`dsh:?` 表示无法确认。详情分别列出写锁归属、恢复目标和上次连接的 Host。浏览 Hub 不会启动已停止的 Web Host。
+
 【摘要】列优先显示 AI 摘要，没有摘要时显示首条用户消息；末条用户消息单独显示。会话有新活动后，按 `g` 刷新。按 `a y` 筛选 Antigravity。Hub 会在后台回放 `agy` 历史以读取用户首句和末句，原项目目录已缺失的会话也可读取。
 
 | 按键 | 操作 |
@@ -133,7 +135,7 @@ node agent-dash-dsh-export.mjs codex "$ROLLOUT" "$SESSION_ID" "$PROJECT" "$PI_SE
 
 | 变量 | 用途 |
 |---|---|
-| `agent-dash-dsh-connection` | `auto`（默认）优先连接 Desktop，找不到 Desktop 时使用托管 `dsh web`。恢复已打开的会话时沿用会话记录的 Host 类型。`desktop` 和 `managed` 可显式选择 Host。 |
+| `agent-dash-dsh-connection` | `auto`（默认）优先连接 Desktop，找不到 Desktop 时使用托管 `dsh web`；`desktop` 和 `managed` 指定新会话使用的 Host。从 Hub 恢复时优先选择当前持有写锁的 Host。 |
 | `agent-dash-dsh-permission` | 新会话默认使用完全权限 `"danger-full-access"`。设为 `nil` 可沿用 Host 默认值。 |
 | `agent-dash-notify` | 开关后台任务结束提醒 |
 

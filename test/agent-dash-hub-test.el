@@ -685,6 +685,21 @@
    (should (equal (sort (mapcar #'caddr agent-dash-fake-calls) #'string<)
                   '("s1-aaaaaaaa" "s2-bbbbbbbb")))))
 
+(ert-deftest agent-dash-hub-test-dsh-host-label-and-open ()
+  (let ((row '(:backend dsh :id "shared" :root "/tmp" :dsh-hosts (desktop managed)
+                        :dsh-mode managed :dsh-owner managed))
+        called)
+    (dolist (pair '((managed . "dsh:W") (desktop . "dsh:D") (nil . "dsh") (unknown . "dsh:?")))
+      (should (equal (agent-dash-hub--row-agent-label
+                      (plist-put (copy-sequence row) :dsh-owner (car pair)))
+                     (cdr pair))))
+    (cl-letf (((symbol-function 'agent-dash-hub--chat) #'ignore)
+              ((symbol-function 'agent-dash-open)
+               (lambda (backend root id)
+                 (setq called (list backend root id agent-dash-dsh--open-mode)))))
+      (agent-dash-hub-open-row row)
+      (should (equal called '(dsh "/tmp" "shared" managed))))))
+
 (ert-deftest agent-dash-hub-test-short-ids ()
   (let ((short (agent-dash-hub--short-ids
                 (mapcar (lambda (id) (list :id id))
